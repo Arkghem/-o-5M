@@ -473,12 +473,19 @@ void O5MRendergraph::execute(vk::raii::CommandBuffer& commandBuffer, vk::Queue q
                         .image = resource.getImage(instance),
                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        // Barriers are image-granular: compile() tracks ONE
+                        // layout per resource, so the transition has to cover
+                        // every subresource. Hard-coding levelCount/layerCount
+                        // to 1 left cube faces 1..5 and prefilter mips 1..N in
+                        // their old layout (validation: 00344 / 09600).
+                        // Per-subresource tracking is the finer-grained fix and
+                        // is deliberately out of scope for now.
                         .subresourceRange = {
                             .aspectMask = O5MDevice::aspectFromFormat(std::get<ImageInfo>(m_resourceInfos.at(barrierState.handle).info).format),
                             .baseMipLevel = 0,
-                            .levelCount = 1,
+                            .levelCount = VK_REMAINING_MIP_LEVELS,
                             .baseArrayLayer = 0,
-                            .layerCount = 1
+                            .layerCount = VK_REMAINING_ARRAY_LAYERS
                         }
                     };
                     commandBuffer.pipelineBarrier(barrierState.from.stages, barrierState.to.stages, {}, nullptr, nullptr, ImageBarrier);

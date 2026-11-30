@@ -71,13 +71,15 @@ public:
         vk::Format format,
         vk::ImageAspectFlags aspect = {}); 
 
-    // Whole-cube view: all 6 layers, levels [0, mipLevels). Writing a specific
-    // mip still needs a view whose baseMipLevel is that mip (imageStore binds
-    // the view's base level) -- that per-mip view is an M4 concern.
+    // Whole-cube view: all 6 layers, levels [baseMipLevel, baseMipLevel + mipLevels).
+    // imageStore has no LOD argument, so writing one mip of a cube chain needs a
+    // single-level view whose baseMipLevel is that mip (the IBL prefilter pass
+    // binds one such view per mip).
     vk::raii::ImageView createImageViewCube(
         const vk::Image image,
         vk::Format format,
-        uint32_t mipLevels = 1);
+        uint32_t mipLevels = 1,
+        uint32_t baseMipLevel = 0);
 
     void copyBuffer(const vk::raii::Buffer& src, const vk::raii::Buffer& dst,
                     vk::DeviceSize size);

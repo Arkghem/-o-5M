@@ -196,7 +196,8 @@ O5MDevice::createImageCube(vk::Format format, uint32_t extent, uint32_t mipLevel
 vk::raii::ImageView O5MDevice::createImageViewCube(
     const vk::Image image,
     vk::Format format,
-    uint32_t mipLevels
+    uint32_t mipLevels,
+    uint32_t baseMipLevel
 ) {
     vk::ImageViewCreateInfo viewInfo {
         .image = image,
@@ -204,7 +205,7 @@ vk::raii::ImageView O5MDevice::createImageViewCube(
         .format = format,
         .subresourceRange = {
             .aspectMask = vk::ImageAspectFlagBits::eColor,
-            .baseMipLevel = 0,
+            .baseMipLevel = baseMipLevel,
             .levelCount = mipLevels,
             .baseArrayLayer = 0,
             .layerCount = 6
