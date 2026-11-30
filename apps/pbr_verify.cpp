@@ -421,7 +421,6 @@ int main(int argc, char** argv) {
         {3, 0, vk::Format::eR32G32Sfloat, static_cast<uint32_t>(offsetof(O5MMeshResource::Vertex, m_texCoord))}
     };
 
-
     const vk::StencilOpState baseStencil =
         makeStencilState(vk::CompareOp::eAlways, vk::StencilOp::eReplace, 0xFF, 1);
     const vk::StencilOpState outlineStencil =
@@ -613,8 +612,8 @@ int main(int argc, char** argv) {
         ResourceInfo equirectInfo(equirectName, equirectExtent, iblFormat,
                                   ResourceSource::Created);
         O5MShaderResource equirectShader("equirect_sky_generator", vk::ShaderStageFlagBits::eCompute, device);
-        auto shaderData = readTextFile(O5M_SHADER_DIR + std::string("/") + "equirect_sky.glsl");
-        equirectShader.setData(shaderData.data(), shaderData.size());
+        auto equirectShaderData = readTextFile(O5M_SHADER_DIR + std::string("/") + "equirect_sky.glsl");
+        equirectShader.setData(equirectShaderData.data(), equirectShaderData.size());
         equirectShader.load();
 
         struct SkyParamsUBO {
@@ -639,23 +638,56 @@ int main(int argc, char** argv) {
             .pushConstants = {{{vk::ShaderStageFlagBits::eCompute}, 0, sizeof(SkyParamsUBO)}}
         };
         O5MPipeline skyPipeline(device, skySpec);
+        skyPipeline.createComputePipeline(equirectShader.getShaderModule(), "main");
 
-        // irradiance cube resources declared below.
+        // skyCube resources declared below.
+        O5MShaderResource toCubeShader("equirect_to_cube.glsl", vk::ShaderStageFlagBits::eCompute, device);
+        auto toCubeShaderData = readTextFile(O5M_SHADER_DIR + std::string("/") + "equirect_to_cube.glsl");
+        toCubeShader.setData(toCubeShaderData.data(), toCubeShaderData.size());
+        toCubeShader.load();
 
         const auto cubeLayout = descriptorAllocator.createLayout(
                 DescriptorSetLayoutDesc{
-                    {0, vk::DescriptorType::eStorageImage, vk::ShaderStageFlagBits::eCompute},
+                    {0, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eCompute},
                     {1, vk::DescriptorType::eStorageImage, vk::ShaderStageFlagBits::eCompute},
                 });
         auto cubeSets = descriptorAllocator.allocate(cubeLayout, 1);
 
-        descriptorAllocator.writeImage(cubeSets[0], 0, vk::DescriptorType::eStorageImage, *bakedEnvironment.skyCube.view, nullptr, vk::ImageLayout::eGeneral);
+        descriptorAllocator.writeImage(cubeSets[0], 0, vk::DescriptorType::eCombinedImageSampler, *equirect.view, *sampler, vk::ImageLayout::eShaderReadOnlyOptimal);
+
+        descriptorAllocator.writeImage(cubeSets[0], 1, vk::DescriptorType::eStorageImage, *bakedEnvironment.skyCube.view, nullptr, vk::ImageLayout::eGeneral);
+
         O5MPipelineSpec cubeSpec{
             .setLayouts = {descriptorAllocator.getLayout(cubeLayout)}
         };
         
         O5MPipeline cubePipeline(device, cubeSpec);
+        cubePipeline.createComputePipeline(toCubeShader.getShaderModule(), "main");
 
+        // irradianceCube resources declared below.
+        O5MShaderResource irradianceCubeShader("irradiance_convolve.glsl", vk::ShaderStageFlagBits::eCompute, device);
+        auto irradianceShaderData = readTextFile(O5M_SHADER_DIR + std::string("/") + "irradiance_convolve.glsl");
+        irradianceCubeShader.setData(irradianceShaderData.data(), irradianceShaderData.size());
+        irradianceCubeShader.load();
+
+        const auto irradianceLayout = descriptorAllocator.createLayout(
+                DescriptorSetLayoutDesc {
+                    {0, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eCompute},
+                    {1, vk::DescriptorType::eStorageImage, vk::ShaderStageFlagBits::eCompute}
+                });
+
+        auto irradianceSets = descriptorAllocator.allocate(irradianceLayout, 1);
+
+        descriptorAllocator.writeImage(irradianceSets[0], 0, vk::DescriptorType::eCombinedImageSampler, *bakedEnvironment.skyCube.view, sampler);
+        descriptorAllocator.writeImage(irradianceSets[0], 1, vk::DescriptorType::eStorageImage, *bakedEnvironment.irradianceCube.view, nullptr, vk::ImageLayout::eGeneral);
+
+        O5MPipelineSpec irradianceSpec {
+            .setLayouts = { descriptorAllocator.getLayout(irradianceLayout) }
+        };
+
+
+        O5MPipeline irradiancePipeline(device, irradianceSpec);
+        irradiancePipeline.createComputePipeline(irradianceCubeShader.getShaderModule(), "main");
         // Persisted outputs: allocated above, imported so the graph writes
         // through a handle it does not own. `compiled` still tracks layouts
         // for them; only the memory ownership stays outside.
@@ -706,7 +738,7 @@ int main(int argc, char** argv) {
                 skyPipeline.bindPipeline(cmd);
                 skyPipeline.bindDescriptorSet(cmd, skySet.set);
                 skyPipeline.pushConstant(cmd, vk::ShaderStageFlagBits::eCompute, skyParamsData, 0);
-                cmd.dispatch(2048/32, 1024/32, 1);
+                cmd.dispatch(2048/32, 2048/32, 1);
             });
 
         graph->addComputePass("equirect-to-cube",
@@ -717,7 +749,7 @@ int main(int argc, char** argv) {
             [&cubePipeline, cubeSet = cubeSets[0]](O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
                 cubePipeline.bindPipeline(cmd);
                 cubePipeline.bindDescriptorSet(cmd, cubeSet.set);
-                cmd.dispatch(1024/32, 1024/32, 6);
+                cmd.dispatch(2048/32, 1024/32, 6); // note: hard-coding.
             });
 
         graph->addComputePass("irradiance-convolve",
@@ -725,8 +757,10 @@ int main(int argc, char** argv) {
                 builder.read(skyCubeInfo, TexRead::Sampled);
                 builder.write(irradianceInfo, TexWrite::Storage);
             },
-            [](O5MRenderContext&, vk::raii::CommandBuffer&) {
-            
+            [&irradiancePipeline, irradianceSet = irradianceSets[0]](O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
+                irradiancePipeline.bindPipeline(cmd);
+                irradiancePipeline.bindDescriptorSet(cmd, irradianceSet.set);
+                cmd.dispatch(2, 2, 6);
             });
 
         // 4. specular prefilter: GGX importance sampling, mip = roughness.
