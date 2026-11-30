@@ -3,7 +3,7 @@
 layout(local_size_x = 32, local_size_y = 32) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uSky;
-layout(set = 0, binding = 1, rgba16f) writeonly uniform image2DArray uSkyCube;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform imageCube uSkyCube;
 
 const float PI = 3.14159265358979;
 
