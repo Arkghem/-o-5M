@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -55,6 +56,24 @@ struct CameraUBO {
     glm::vec4 camPos;
     glm::vec4 params;
 };
+
+// Mirrors common/light.glsl (std140): sun at 0, pointLights at 32, pointCount at 288.
+struct DirLightGpu {
+    glm::vec4 direct;          // xyz: direction the light travels, w: unused
+    glm::vec4 colorIntensity;  // rgb: color, a: intensity
+};
+
+struct PointLightGpu {
+    glm::vec4 positionRadius;  // xyz: position, w: radius (0 = point light)
+    glm::vec4 colorIntensity;
+};
+
+struct LightsUBO {
+    DirLightGpu sun;
+    PointLightGpu pointLights[8];
+    int32_t pointCount;
+};
+static_assert(sizeof(LightsUBO) == 292, "LightsUBO must match the std140 layout of common/light.glsl");
 
 struct Attachment {
     vk::raii::Image image = nullptr;
@@ -259,6 +278,14 @@ std::string expandIncludes(const std::string& source,
     return out;
 }
 
+// Reads a GLSL file and resolves its #include lines: relative to the file
+// first, then the shader root. Shaders without includes work too.
+std::string readShaderSource(const std::string& path) {
+    std::vector<std::string> includeStack;
+    return expandIncludes(readTextFile(path), dirName(path), { O5M_SHADER_DIR },
+                          includeStack, 0);
+}
+
 uint32_t findGraphicsQueueFamily(const vk::raii::PhysicalDevice& physicalDevice) {
     const auto properties = physicalDevice.getQueueFamilyProperties();
     for (uint32_t i = 0; i < properties.size(); ++i) {
@@ -373,6 +400,13 @@ int main(int argc, char** argv) {
     };
     auto renderFinishedPool = makeRenderFinished();
 
+    // Sun and sky. kSunDirection is the single source of truth for the light:
+    // it points from the surface towards the sun. The sky bake uses it as is,
+    // and the lights UBO flips it (see DirLightGpu::direct).
+    const glm::vec3 kSunDirection = glm::normalize(glm::vec3(0.45f, 0.75f, -0.35f));
+    const glm::vec3 kSunColor(1.0f, 0.95f, 0.85f);
+    constexpr float kSunIntensity = 4.0f;
+
     std::vector<std::pair<vk::raii::Buffer, vk::raii::DeviceMemory>> cameraUBO;
     cameraUBO.reserve(kInFlight);
     for (uint32_t i = 0; i < kInFlight; ++i) {
@@ -381,15 +415,51 @@ int main(int argc, char** argv) {
                     vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent));
     }
 
+    // Lights are static for now: one sun, no point lights.
+    auto lightsUbo = device.createBuffer(
+        sizeof(LightsUBO), vk::BufferUsageFlagBits::eUniformBuffer,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+    {
+        LightsUBO lights{};
+        lights.sun.direct = glm::vec4(-kSunDirection, 0.0f);
+        lights.sun.colorIntensity = glm::vec4(kSunColor, kSunIntensity);
+        lights.pointCount = 0;
+        void* mapped = lightsUbo.second.mapMemory(0, vk::WholeSize);
+        std::memcpy(mapped, &lights, sizeof(lights));
+        lightsUbo.second.unmapMemory();
+    }
+
     const vk::Format colorFormat = vk::Format::eR16G16B16A16Sfloat; // HDR
     const vk::Format depthFormat = pickDepthFormat(physicalDevice);
     const vk::Format normalFormat = vk::Format::eR8G8B8A8Unorm;
     vk::Extent2D renderExtent = swapchain.getExtent();
 
     O5MDescriptorAllocator descriptorAllocator(device);
+    // set 0 is the global set (phase4-pbr.md 3.3): b0 camera, b1 lights, b2 the
+    // shadow comparison sampler (M3, not declared yet), b3 irradiance cube,
+    // b4 prefiltered cube, b5 BRDF LUT. The name predates the extra bindings.
     const DescriptorSetLayoutHandle cameraLayoutHandle = 
         descriptorAllocator.createLayout(DescriptorSetLayoutDesc{
             {0, vk::DescriptorType::eUniformBuffer, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment},
+            {1, vk::DescriptorType::eUniformBuffer, vk::ShaderStageFlagBits::eFragment},
+            {3, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+            {4, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+            {5, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+        });
+
+    // Lighting pass, set 1: the G-buffer plus the sky cube for the background.
+    const DescriptorSetLayoutHandle lightingInputsLayoutHandle =
+        descriptorAllocator.createLayout(DescriptorSetLayoutDesc{
+            {0, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+            {1, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+            {2, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+            {3, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+        });
+
+    // Tonemap pass, set 0: the HDR scene.
+    const DescriptorSetLayoutHandle tonemapLayoutHandle =
+        descriptorAllocator.createLayout(DescriptorSetLayoutDesc{
+            {0, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
         });
 
     const vk::DescriptorSetLayout cameralayout = 
@@ -401,6 +471,9 @@ int main(int argc, char** argv) {
             cameraSets[i], 0, vk::DescriptorType::eUniformBuffer,
                 {*cameraUBO[i].first, 0, sizeof(CameraUBO)});
     }
+
+    DescriptorSet lightingInputsSet = descriptorAllocator.allocate(lightingInputsLayoutHandle, 1)[0];
+    DescriptorSet tonemapSet = descriptorAllocator.allocate(tonemapLayoutHandle, 1)[0];
 
     vk::SamplerCreateInfo samplerInfo;
     samplerInfo.setMagFilter(vk::Filter::eLinear)
@@ -465,6 +538,10 @@ int main(int argc, char** argv) {
     vk::ImageLayout hdrColorLayout = vk::ImageLayout::eUndefined;
     std::vector<vk::ImageLayout> backbufferLayouts(
         swapchain.getImageCount(), vk::ImageLayout::eUndefined);
+    // Descriptor sets that reference the attachments hold raw view handles, so
+    // they must be rewritten whenever the attachments are recreated. The writer
+    // is defined further down, once the sets and the baked inputs exist.
+    std::function<void()> refreshAttachmentSets;
 
     auto recreateAttachments = [&]() {
         const vk::Extent2D extent = swapchain.getExtent();
@@ -493,6 +570,10 @@ int main(int argc, char** argv) {
         hdrColorLayout = vk::ImageLayout::eUndefined;
         backbufferLayouts.assign(swapchain.getImageCount(),
                                  vk::ImageLayout::eUndefined);
+
+        if (refreshAttachmentSets) {
+            refreshAttachmentSets();
+        }
     };
 
     //confusing
@@ -575,6 +656,11 @@ int main(int argc, char** argv) {
         Attachment skyCube;
         Attachment irradianceCube;
         Attachment prefilteredCube;
+        // One single-level cube view per prefilter mip. imageStore cannot pick a
+        // mip level, so the pass binds the view of the level it writes. They are
+        // kept here (not inside the bake lambda) because the descriptor sets
+        // store the view handle and are read while the graph executes.
+        std::vector<vk::raii::ImageView> prefilteredMipViews;
         Attachment brdfLUT;
     };
     BakedEnvironment bakedEnvironment;
@@ -587,9 +673,21 @@ int main(int argc, char** argv) {
     bakedEnvironment.prefilteredCube = createCubeAttachment(
         device, iblFormat, prefilteredCubeExtent.width, kPrefilteredMipLevels,
         vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage);
+    bakedEnvironment.prefilteredMipViews.reserve(kPrefilteredMipLevels);
+    for (uint32_t mip = 0; mip < kPrefilteredMipLevels; ++mip) {
+        bakedEnvironment.prefilteredMipViews.emplace_back(device.createImageViewCube(
+            *bakedEnvironment.prefilteredCube.image, iblFormat, /*mipLevels=*/1, mip));
+    }
     bakedEnvironment.brdfLUT = createAttachment(
         device, lutFormat, brdfLutExtent,
         vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled);
+
+    // The prefiltered cube is sampled by roughness (textureLod picks the mip),
+    // so its sampler must expose the whole chain. The default sampler is
+    // clamped to mip 0 and stays right for every single-mip input.
+    vk::SamplerCreateInfo prefilterSamplerInfo = samplerInfo;
+    prefilterSamplerInfo.setMaxLod(static_cast<float>(kPrefilteredMipLevels - 1));
+    vk::raii::Sampler prefilterSampler(device.getDevice(), prefilterSamplerInfo);
 
 
     // --- baking graph: built once, executed once, swapchain-free ------------
@@ -597,22 +695,20 @@ int main(int argc, char** argv) {
         auto graph = std::make_unique<O5MRendergraph>(device);
 
         // The only graph-owned resource. It is read by the conversion pass and
-        // never needed again, so its lifetime is the graph's lifetime.
+        // never needed again, so its lifetime is the graph's lifetime. Nobody
+        // outside the graph may hold a handle to it: its image/view only exist
+        // after compile(), and they are gone with the graph. The descriptor
+        // sets therefore take the view from the RenderContext, never from a
+        // locally created attachment.
         std::string equirectName = "skyEquirect";
 
         const vk::Extent2D equirectExtent{ skyCubeExtent.width,
                                            skyCubeExtent.width / 2 };
-        Attachment equirect = createAttachment(
-            device,
-            iblFormat,
-            equirectExtent,
-            vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled
-        );
 
         ResourceInfo equirectInfo(equirectName, equirectExtent, iblFormat,
                                   ResourceSource::Created);
         O5MShaderResource equirectShader("equirect_sky_generator", vk::ShaderStageFlagBits::eCompute, device);
-        auto equirectShaderData = readTextFile(O5M_SHADER_DIR + std::string("/") + "equirect_sky.glsl");
+        auto equirectShaderData = readTextFile(O5M_SHADER_DIR + std::string("/fullscreen/") + "equirect_sky.glsl");
         equirectShader.setData(equirectShaderData.data(), equirectShaderData.size());
         equirectShader.load();
 
@@ -624,7 +720,16 @@ int main(int argc, char** argv) {
             glm::vec4 groundColor;
         };
 
+        // Placeholder values, tune freely. The sun disk in the sky is off by
+        // default: the directional light already accounts for the sun, so a
+        // disk in the IBL would count it twice (and being tiny, it would
+        // speckle in the convolutions).
         SkyParamsUBO skyParamsData = {};
+        skyParamsData.sunColorIntensity = glm::vec4(kSunColor, 0.0f);
+        skyParamsData.sunDirection      = glm::vec4(kSunDirection, 0.0f);
+        skyParamsData.zenithColor       = glm::vec4(0.20f, 0.45f, 0.90f, 1.0f);
+        skyParamsData.horizonColor      = glm::vec4(0.75f, 0.82f, 0.92f, 1.0f);
+        skyParamsData.groundColor       = glm::vec4(0.16f, 0.14f, 0.12f, 1.0f);
 
         const auto skyLayout = descriptorAllocator.createLayout(
             DescriptorSetLayoutDesc{
@@ -632,17 +737,22 @@ int main(int argc, char** argv) {
             });
         auto skySets = descriptorAllocator.allocate(skyLayout, 1);
 
-        descriptorAllocator.writeImage(skySets[0], 0, vk::DescriptorType::eStorageImage, *equirect.view, nullptr, vk::ImageLayout::eGeneral);
+        // Binding 0 (the Created equirect image) is written in the record lambda
+        // below: only the graph knows that image, and only after compile().
         O5MPipelineSpec skySpec{
             .setLayouts = {descriptorAllocator.getLayout(skyLayout)},
             .pushConstants = {{{vk::ShaderStageFlagBits::eCompute}, 0, sizeof(SkyParamsUBO)}}
         };
-        O5MPipeline skyPipeline(device, skySpec);
-        skyPipeline.createComputePipeline(equirectShader.getShaderModule(), "main");
+        // The record lambda below is stored in the graph and only runs from
+        // execute(), i.e. after this function has returned and its locals are
+        // gone. A reference capture would dangle, so the pipeline is shared:
+        // the value capture keeps it alive for as long as the graph lives.
+        auto skyPipeline = std::make_shared<O5MPipeline>(device, skySpec);
+        skyPipeline->createComputePipeline(equirectShader.getShaderModule(), "main");
 
         // skyCube resources declared below.
         O5MShaderResource toCubeShader("equirect_to_cube.glsl", vk::ShaderStageFlagBits::eCompute, device);
-        auto toCubeShaderData = readTextFile(O5M_SHADER_DIR + std::string("/") + "equirect_to_cube.glsl");
+        auto toCubeShaderData = readTextFile(O5M_SHADER_DIR + std::string("/fullscreen/") + "equirect_to_cube.glsl");
         toCubeShader.setData(toCubeShaderData.data(), toCubeShaderData.size());
         toCubeShader.load();
 
@@ -653,20 +763,20 @@ int main(int argc, char** argv) {
                 });
         auto cubeSets = descriptorAllocator.allocate(cubeLayout, 1);
 
-        descriptorAllocator.writeImage(cubeSets[0], 0, vk::DescriptorType::eCombinedImageSampler, *equirect.view, *sampler, vk::ImageLayout::eShaderReadOnlyOptimal);
-
+        // Binding 0 (the same Created image, now sampled) is written in the
+        // record lambda below.
         descriptorAllocator.writeImage(cubeSets[0], 1, vk::DescriptorType::eStorageImage, *bakedEnvironment.skyCube.view, nullptr, vk::ImageLayout::eGeneral);
 
         O5MPipelineSpec cubeSpec{
             .setLayouts = {descriptorAllocator.getLayout(cubeLayout)}
         };
         
-        O5MPipeline cubePipeline(device, cubeSpec);
-        cubePipeline.createComputePipeline(toCubeShader.getShaderModule(), "main");
+        auto cubePipeline = std::make_shared<O5MPipeline>(device, cubeSpec);
+        cubePipeline->createComputePipeline(toCubeShader.getShaderModule(), "main");
 
         // irradianceCube resources declared below.
         O5MShaderResource irradianceCubeShader("irradiance_convolve.glsl", vk::ShaderStageFlagBits::eCompute, device);
-        auto irradianceShaderData = readTextFile(O5M_SHADER_DIR + std::string("/") + "irradiance_convolve.glsl");
+        auto irradianceShaderData = readTextFile(O5M_SHADER_DIR + std::string("/fullscreen/") + "irradiance_convolve.glsl");
         irradianceCubeShader.setData(irradianceShaderData.data(), irradianceShaderData.size());
         irradianceCubeShader.load();
 
@@ -685,9 +795,78 @@ int main(int argc, char** argv) {
             .setLayouts = { descriptorAllocator.getLayout(irradianceLayout) }
         };
 
+        auto irradiancePipeline = std::make_shared<O5MPipeline>(device, irradianceSpec);
+        irradiancePipeline->createComputePipeline(irradianceCubeShader.getShaderModule(), "main");
 
-        O5MPipeline irradiancePipeline(device, irradianceSpec);
-        irradiancePipeline.createComputePipeline(irradianceCubeShader.getShaderModule(), "main");
+        // prefilteredCube resources declared below.
+        O5MShaderResource prefilterShader("prefilter_convolve.glsl", vk::ShaderStageFlagBits::eCompute, device);
+        auto prefilterShaderData = readTextFile(O5M_SHADER_DIR + std::string("/fullscreen/") + "prefilter_convolve.glsl");
+        prefilterShader.setData(prefilterShaderData.data(), prefilterShaderData.size());
+        prefilterShader.load();
+
+        const auto prefilterLayout = descriptorAllocator.createLayout(
+                DescriptorSetLayoutDesc {
+                    {0, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eCompute},
+                    {1, vk::DescriptorType::eStorageImage, vk::ShaderStageFlagBits::eCompute}
+                });
+
+        // Mirrors the push_constant block of prefilter_convolve.glsl.
+        struct PrefilterParams {
+            float roughness;      // mip / (kPrefilteredMipLevels - 1)
+            uint32_t sampleCount; // GGX importance samples per texel
+        };
+        constexpr uint32_t kPrefilterSamples = 1024;
+
+        auto prefilterSets = descriptorAllocator.allocate(prefilterLayout, kPrefilteredMipLevels);
+        for (uint32_t mip = 0; mip < kPrefilteredMipLevels; ++mip) {
+            // Same sky cube for every mip; only the output view changes.
+            descriptorAllocator.writeImage(
+                prefilterSets[mip], 0, vk::DescriptorType::eCombinedImageSampler,
+                *bakedEnvironment.skyCube.view, sampler);
+            descriptorAllocator.writeImage(
+                prefilterSets[mip], 1, vk::DescriptorType::eStorageImage,
+                *bakedEnvironment.prefilteredMipViews[mip], nullptr,
+                vk::ImageLayout::eGeneral);
+        }
+
+        O5MPipelineSpec prefilterSpec {
+            .setLayouts = { descriptorAllocator.getLayout(prefilterLayout) },
+            .pushConstants = {{{vk::ShaderStageFlagBits::eCompute}, 0, sizeof(PrefilterParams)}}
+        };
+
+        auto prefilterPipeline = std::make_shared<O5MPipeline>(device, prefilterSpec);
+        prefilterPipeline->createComputePipeline(prefilterShader.getShaderModule(), "main");
+
+        // brdfLUT resources declared below.
+        // Split-sum second term: a fullscreen triangle integrating the BRDF over
+        // (NdotV, roughness) analytically. No descriptors and no vertex buffer,
+        // so the whole resource set is the shader pair plus the pipeline.
+        O5MShaderResource brdfLutShader("brdf_lut.frag", vk::ShaderStageFlagBits::eFragment, device);
+        auto brdfLutShaderData = readTextFile(O5M_SHADER_DIR + std::string("/fullscreen/") + "brdf_lut.frag");
+        brdfLutShader.setData(brdfLutShaderData.data(), brdfLutShaderData.size());
+        brdfLutShader.load();
+
+        O5MShaderResource fullscreenVertShader("quad.vert", vk::ShaderStageFlagBits::eVertex, device);
+        auto fullscreenVertData = readTextFile(O5M_SHADER_DIR + std::string("/fullscreen/") + "quad.vert");
+        fullscreenVertShader.setData(fullscreenVertData.data(), fullscreenVertData.size());
+        fullscreenVertShader.load();
+
+        // Mirrors the push_constant block of brdf_lut.frag.
+        struct BrdfLutParams {
+            uint32_t tableSize;    // brdfLutExtent.width
+            uint32_t sampleCount;  // importance samples per texel
+        };
+        constexpr uint32_t kBrdfLutSamples = 1024;
+
+        O5MPipelineSpec brdfLutSpec {
+            .colorFormats = { lutFormat },  // RG16F: x = scale, y = bias
+            .pushConstants = {{{vk::ShaderStageFlagBits::eFragment}, 0, sizeof(BrdfLutParams)}}
+        };
+
+        auto brdfLutPipeline = std::make_shared<O5MPipeline>(device, brdfLutSpec);
+        brdfLutPipeline->createPipeline(fullscreenVertShader.getShaderModule(),
+                                        brdfLutShader.getShaderModule());
+
         // Persisted outputs: allocated above, imported so the graph writes
         // through a handle it does not own. `compiled` still tracks layouts
         // for them; only the memory ownership stays outside.
@@ -734,11 +913,17 @@ int main(int argc, char** argv) {
             [equirectInfo](O5MPassBuilder& builder) mutable {
                 builder.write(equirectInfo, TexWrite::Storage);
             },
-            [&skyPipeline, skySet = skySets[0], skyParamsData](O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
-                skyPipeline.bindPipeline(cmd);
-                skyPipeline.bindDescriptorSet(cmd, skySet.set);
-                skyPipeline.pushConstant(cmd, vk::ShaderStageFlagBits::eCompute, skyParamsData, 0);
-                cmd.dispatch(2048/32, 2048/32, 1);
+            [skyPipeline, skySet = skySets[0], skyParamsData, equirectInfo,
+             equirectExtent, &descriptorAllocator](O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
+                descriptorAllocator.writeImage(
+                    skySet, 0, vk::DescriptorType::eStorageImage,
+                    ctx.getImageView(equirectInfo.handle), nullptr,
+                    vk::ImageLayout::eGeneral);
+                skyPipeline->bindPipeline(cmd);
+                skyPipeline->bindDescriptorSet(cmd, skySet.set);
+                skyPipeline->pushConstant(cmd, vk::ShaderStageFlagBits::eCompute, skyParamsData, 0);
+                // local_size is 32x32 (equirect_sky.glsl).
+                cmd.dispatch(equirectExtent.width / 32, equirectExtent.height / 32, 1);
             });
 
         graph->addComputePass("equirect-to-cube",
@@ -746,10 +931,16 @@ int main(int argc, char** argv) {
                 builder.read(equirectInfo, TexRead::Sampled);
                 builder.write(skyCubeInfo, TexWrite::Storage);
             },
-            [&cubePipeline, cubeSet = cubeSets[0]](O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
-                cubePipeline.bindPipeline(cmd);
-                cubePipeline.bindDescriptorSet(cmd, cubeSet.set);
-                cmd.dispatch(2048/32, 1024/32, 6); // note: hard-coding.
+            [cubePipeline, cubeSet = cubeSets[0], equirectInfo, &descriptorAllocator,
+             &sampler, skyCubeExtent](O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
+                descriptorAllocator.writeImage(
+                    cubeSet, 0, vk::DescriptorType::eCombinedImageSampler,
+                    ctx.getImageView(equirectInfo.handle), sampler,
+                    vk::ImageLayout::eShaderReadOnlyOptimal);
+                cubePipeline->bindPipeline(cmd);
+                cubePipeline->bindDescriptorSet(cmd, cubeSet.set);
+                // local_size is 32x32 (equirect_to_cube.glsl); one z work group per face.
+                cmd.dispatch(skyCubeExtent.width / 32, skyCubeExtent.width / 32, 6);
             });
 
         graph->addComputePass("irradiance-convolve",
@@ -757,9 +948,9 @@ int main(int argc, char** argv) {
                 builder.read(skyCubeInfo, TexRead::Sampled);
                 builder.write(irradianceInfo, TexWrite::Storage);
             },
-            [&irradiancePipeline, irradianceSet = irradianceSets[0]](O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
-                irradiancePipeline.bindPipeline(cmd);
-                irradiancePipeline.bindDescriptorSet(cmd, irradianceSet.set);
+            [irradiancePipeline, irradianceSet = irradianceSets[0]](O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
+                irradiancePipeline->bindPipeline(cmd);
+                irradiancePipeline->bindDescriptorSet(cmd, irradianceSet.set);
                 cmd.dispatch(2, 2, 6);
             });
 
@@ -769,11 +960,22 @@ int main(int argc, char** argv) {
                 builder.read(skyCubeInfo, TexRead::Sampled);
                 builder.write(prefilteredInfo, TexWrite::Storage);
             },
-            [](O5MRenderContext&, vk::raii::CommandBuffer&) {
-                // TODO(M4): one dispatch per mip (per-mip cube views are still
-                //   missing) or a subresource-aware barrier plan; the graph's
-                //   image-granularity barriers vs per-mip dependencies is the
-                //   known friction to solve here.
+            [prefilterPipeline, prefilterSets = std::move(prefilterSets),
+             prefilteredCubeExtent](O5MRenderContext&, vk::raii::CommandBuffer& cmd) {
+                prefilterPipeline->bindPipeline(cmd);
+                for (uint32_t mip = 0; mip < kPrefilteredMipLevels; ++mip) {
+                    // roughness 0 = untouched sky, last mip = fully blurred.
+                    const float roughness = static_cast<float>(mip) /
+                        static_cast<float>(kPrefilteredMipLevels - 1);
+                    const uint32_t faceSize = std::max(1u, prefilteredCubeExtent.width >> mip);
+                    const uint32_t groups = (faceSize + 31u) / 32u;
+
+                    prefilterPipeline->bindDescriptorSet(cmd, prefilterSets[mip].set);
+                    prefilterPipeline->pushConstant(
+                        cmd, vk::ShaderStageFlagBits::eCompute,
+                        PrefilterParams{ roughness, kPrefilterSamples }, 0);
+                    cmd.dispatch(groups, groups, 6);
+                }
             });
 
         // 5. BRDF LUT: RG16F, x = scale, y = bias (split-sum second term).
@@ -781,9 +983,18 @@ int main(int argc, char** argv) {
             [brdfLutInfo](O5MPassBuilder& builder) mutable {
                 builder.write(brdfLutInfo, TexWrite::ColorStore);
             },
-            [](O5MRenderContext&, vk::raii::CommandBuffer&) {
-                // TODO(M4): fullscreen triangle integrating the BRDF over
-                //   NdotV x roughness.
+            [brdfLutPipeline, brdfLutInfo, brdfLutExtent](
+                O5MRenderContext& context, vk::raii::CommandBuffer& cmd) {
+                O5MBeginInfo beginInfo{};
+                beginInfo.colorViews = { context.getImageView(brdfLutInfo.handle) };
+                beginInfo.extent = brdfLutExtent;
+                O5MPipeline::begin(cmd, beginInfo);
+                brdfLutPipeline->bindPipeline(cmd);
+                brdfLutPipeline->pushConstant(
+                    cmd, vk::ShaderStageFlagBits::eFragment,
+                    BrdfLutParams{ brdfLutExtent.width, kBrdfLutSamples }, 0);
+                cmd.draw(3, 1, 0, 0);  // fullscreen triangle, positions from gl_VertexIndex
+                O5MPipeline::end(cmd);
             });
 
         graph->markOutput(skyCubeInfo.handle);
@@ -806,8 +1017,7 @@ int main(int argc, char** argv) {
         // its Created equirect image) die. The baked outputs are imports and
         // therefore survive this scope.
         device.getQueue().waitIdle();
-        std::cout << "[ok] IBL bake submitted (stub bodies: layouts were "
-                     "transitioned, content is still TODO)\n";
+        std::cout << "[ok] IBL bake done (sky, irradiance, prefiltered, BRDF LUT)\n";
     }
 
     // Layout each baked image is left in by the bake graph -- the last
@@ -823,6 +1033,82 @@ int main(int argc, char** argv) {
     vk::ImageLayout irradianceCubeLayout = vk::ImageLayout::eGeneral;
     vk::ImageLayout prefilteredCubeLayout = vk::ImageLayout::eGeneral;
     vk::ImageLayout brdfLutLayout = vk::ImageLayout::eColorAttachmentOptimal;
+
+    // --- runtime sets: fill in what only exists after the bake ---------------
+    // set 0 (the "camera" set) carries the whole global block: b1 lights, b3
+    // irradiance, b4 prefiltered, b5 BRDF LUT. b0 was written when the set was
+    // allocated. Static for now: written once, never touched again.
+    for (uint32_t i = 0; i < kInFlight; ++i) {
+        descriptorAllocator.writeBuffer(
+            cameraSets[i], 1, vk::DescriptorType::eUniformBuffer,
+            { *lightsUbo.first, 0, sizeof(LightsUBO) });
+        descriptorAllocator.writeImage(
+            cameraSets[i], 3, vk::DescriptorType::eCombinedImageSampler,
+            *bakedEnvironment.irradianceCube.view, sampler);
+        descriptorAllocator.writeImage(
+            cameraSets[i], 4, vk::DescriptorType::eCombinedImageSampler,
+            *bakedEnvironment.prefilteredCube.view, prefilterSampler);
+        descriptorAllocator.writeImage(
+            cameraSets[i], 5, vk::DescriptorType::eCombinedImageSampler,
+            *bakedEnvironment.brdfLUT.view, sampler);
+    }
+
+    // The attachment sets hold raw view handles, so a swapchain rebuild (which
+    // recreates every attachment) must rewrite them. Rewriting in place is
+    // safe: the rebuild only runs with the queue idle (O5MSwapchain::rebuild).
+    auto writeAttachmentSets = [&]() {
+        descriptorAllocator.writeImage(
+            lightingInputsSet, 0, vk::DescriptorType::eCombinedImageSampler,
+            *sceneColor.view, sampler);
+        descriptorAllocator.writeImage(
+            lightingInputsSet, 1, vk::DescriptorType::eCombinedImageSampler,
+            *normalBuffer.view, sampler);
+        descriptorAllocator.writeImage(
+            lightingInputsSet, 2, vk::DescriptorType::eCombinedImageSampler,
+            *depthSampleView, sampler);
+        descriptorAllocator.writeImage(
+            lightingInputsSet, 3, vk::DescriptorType::eCombinedImageSampler,
+            *bakedEnvironment.skyCube.view, sampler);
+        descriptorAllocator.writeImage(
+            tonemapSet, 0, vk::DescriptorType::eCombinedImageSampler,
+            *hdrColor.view, sampler);
+    };
+    writeAttachmentSets();
+    refreshAttachmentSets = writeAttachmentSets;
+
+    // --- runtime pipelines --------------------------------------------------
+    // Both fullscreen passes share quad.vert and render into a format that is
+    // fixed for the process (HDR target / swapchain format). The shader
+    // modules are only needed until the pipelines exist, so they die with
+    // this scope.
+    auto lightingPipeline = std::make_unique<O5MPipeline>(device, O5MPipelineSpec{
+        .colorFormats = { colorFormat },
+        .setLayouts = {
+            descriptorAllocator.getLayout(cameraLayoutHandle),
+            descriptorAllocator.getLayout(lightingInputsLayoutHandle),
+        },
+    });
+    auto tonemapPipeline = std::make_unique<O5MPipeline>(device, O5MPipelineSpec{
+        .colorFormats = { swapchain.getFormat() },
+        .setLayouts = { descriptorAllocator.getLayout(tonemapLayoutHandle) },
+    });
+    {
+        auto loadShader = [&](O5MShaderResource& shader, const char* file) {
+            std::string source = readShaderSource(O5M_SHADER_DIR + std::string("/") + file);
+            shader.setData(source.data(), source.size());
+            shader.load();
+        };
+        O5MShaderResource fullscreenVert("quad.vert", vk::ShaderStageFlagBits::eVertex, device);
+        O5MShaderResource lightingFrag("pbr_lighting.frag", vk::ShaderStageFlagBits::eFragment, device);
+        O5MShaderResource tonemapFrag("tonemap.frag", vk::ShaderStageFlagBits::eFragment, device);
+        loadShader(fullscreenVert, "fullscreen/quad.vert");
+        loadShader(lightingFrag, "pbr/pbr_lighting.frag");
+        loadShader(tonemapFrag, "fullscreen/tonemap.frag");
+        lightingPipeline->createPipeline(
+            fullscreenVert.getShaderModule(), lightingFrag.getShaderModule());
+        tonemapPipeline->createPipeline(
+            fullscreenVert.getShaderModule(), tonemapFrag.getShaderModule());
+    }
 
     bool runtimeGraphDumped = false;
 
@@ -916,6 +1202,21 @@ int main(int argc, char** argv) {
             vk::BufferUsageFlagBits::eUniformBuffer
         );
 
+        // Same pattern as the camera UBO: static data, imported every frame
+        // because the graph is rebuilt every frame.
+        std::string lightsName = "lights";
+        ResourceInfo lightsInfo(
+            lightsName,
+            static_cast<vk::DeviceSize>(sizeof(LightsUBO)),
+            ResourceSource::Imported
+        );
+        graph->importBuffer(
+            lightsName,
+            *lightsUbo.first,
+            sizeof(LightsUBO),
+            vk::BufferUsageFlagBits::eUniformBuffer
+        );
+
         std::string hdrColorName = "hdrColor";
         ResourceInfo hdrColorInfo(hdrColorName, extent, hdrColor.format,
                                   ResourceSource::Imported);
@@ -1005,20 +1306,22 @@ int main(int argc, char** argv) {
         //    also write hdrColor without blend support.
         graph->addGraphicPass("pbr-lighting",
             [sceneColorInfo, normalInfo, depthInfo, hdrColorInfo, cameraInfo,
-             skyCubeInfo, irradianceInfo, prefilteredInfo, brdfLutInfo](
+             lightsInfo, skyCubeInfo, irradianceInfo, prefilteredInfo, brdfLutInfo](
                 O5MPassBuilder& builder) mutable {
                 builder.read(sceneColorInfo, TexRead::Sampled);
                 builder.read(normalInfo, TexRead::Sampled);
                 builder.read(depthInfo, TexRead::Sampled);
                 builder.read(cameraInfo, BufRead::Uniform);
+                builder.read(lightsInfo, BufRead::Uniform);
                 builder.read(skyCubeInfo, TexRead::Sampled);
                 builder.read(irradianceInfo, TexRead::Sampled);
                 builder.read(prefilteredInfo, TexRead::Sampled);
                 builder.read(brdfLutInfo, TexRead::Sampled);
                 builder.write(hdrColorInfo, TexWrite::ColorClear);
             },
-            [hdrColorInfo, extent](O5MRenderContext& context,
-                                   vk::raii::CommandBuffer& cmd) {
+            [hdrColorInfo, extent, lightingPipeline = lightingPipeline.get(),
+             set0 = cameraSets[frame], set1 = lightingInputsSet](
+                O5MRenderContext& context, vk::raii::CommandBuffer& cmd) {
                 O5MBeginInfo beginInfo{};
                 beginInfo.colorViews = {
                     context.getImageView(hdrColorInfo.handle)
@@ -1026,9 +1329,13 @@ int main(int argc, char** argv) {
                 beginInfo.extent = extent;
                 O5MPipeline::begin(cmd, beginInfo);
 
-                // TODO(M2/M3/M4): fullscreen triangle; direct light + shadow
-                //   PCF, ambient from irradiance, specular from prefiltered +
-                //   BRDF LUT, sky for depth == far.
+                // set 0: camera + lights + IBL. set 1: G-buffer + sky cube.
+                // The pipeline outlives the frame loop, so the raw pointer is
+                // valid for as long as this lambda can run.
+                lightingPipeline->bindPipeline(cmd);
+                lightingPipeline->bindDescriptorSets(
+                    cmd, 0, std::array<vk::DescriptorSet, 2>{ set0.set, set1.set });
+                cmd.draw(3, 1, 0, 0);  // fullscreen triangle
 
                 O5MPipeline::end(cmd);
             });
@@ -1040,18 +1347,18 @@ int main(int argc, char** argv) {
                 builder.read(hdrColorInfo, TexRead::Sampled);
                 builder.write(backbufferInfo, TexWrite::Present);
             },
-            [backbufferInfo, extent](O5MRenderContext& context,
-                                     vk::raii::CommandBuffer& cmd) {
+            [backbufferInfo, extent, tonemapPipeline = tonemapPipeline.get(),
+             set = tonemapSet](O5MRenderContext& context,
+                               vk::raii::CommandBuffer& cmd) {
                 O5MBeginInfo beginInfo{};
                 beginInfo.colorViews = {
                     context.getImageView(backbufferInfo.handle)
                 };
                 beginInfo.extent = extent;
-                // Placeholder clear so the skeleton is visibly alive; replace
-                // with the fullscreen triangle in M2.
-                beginInfo.colorClear = vk::ClearColorValue(
-                    std::array<float, 4>{ 0.05f, 0.07f, 0.10f, 1.0f });
                 O5MPipeline::begin(cmd, beginInfo);
+                tonemapPipeline->bindPipeline(cmd);
+                tonemapPipeline->bindDescriptorSet(cmd, set.set);
+                cmd.draw(3, 1, 0, 0);  // fullscreen triangle
                 O5MPipeline::end(cmd);
             });
 

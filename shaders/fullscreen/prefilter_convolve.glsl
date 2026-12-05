@@ -17,7 +17,6 @@ float Chi(float param) {
     return param > 0 ? 1.0f : 0;
 }
 
-// alpha is the GGX parameter itself (perceptualRoughness^2), not alpha^2.
 float distributionGGX(float NdotH, float alpha) {
     float tmp = (NdotH * NdotH) * (alpha * alpha - 1) + 1; 
     return Chi(NdotH) * alpha * alpha / (PI * tmp * tmp);
@@ -66,9 +65,6 @@ void main() {
 
     float alpha = max(pc.roughness * pc.roughness, 1e-3);
 
-    // Solid angle of one source texel (averaged over a cube face: the whole
-    // face is 2pi/3, so 4pi/(6*res^2)) and of one texel of this output mip.
-    // Both are only used to pick a source LOD, never to weight radiance.
     float srcRes     = float(textureSize(uSkyCube, 0).x);
     float srcMaxLod  = float(textureQueryLevels(uSkyCube)) - 1.0;
     float saTexel    = 4.0 * PI / (6.0 * srcRes * srcRes);
@@ -96,9 +92,9 @@ void main() {
                    (NdotL + sqrt(alpha * alpha + (1.0 - alpha * alpha) * NdotL * NdotL));
 
         float NdotH = max(dot(N, H), 0.0);
-        float pdf   = distributionGGX(NdotH, alpha) * NdotH;
+        float pdf   = 0.25 * distributionGGX(NdotH, alpha);
 
-        float saSample = 1.0 / (pdf + 1e-4);
+        float saSample = 1.0 / (pc.sampleCount * pdf + 1e-4);
         float mip = 0.5 * log2((saSample + saOutTexel) / saTexel);
         mip = clamp(mip, 0.0, srcMaxLod);
 
