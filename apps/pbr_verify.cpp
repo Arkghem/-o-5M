@@ -57,23 +57,32 @@ struct CameraUBO {
     glm::vec4 params;
 };
 
-// Mirrors common/light.glsl (std140): sun at 0, pointLights at 32, pointCount at 288.
+// Mirrors common/light.glsl (std140): sun at 0, pointCount at 32.
 struct DirLightGpu {
     glm::vec4 direct;          // xyz: direction the light travels, w: unused
     glm::vec4 colorIntensity;  // rgb: color, a: intensity
 };
 
+// Mirrors PointLight in common/light.glsl (std430): three vec4, 48 bytes.
 struct PointLightGpu {
-    glm::vec4 positionRadius;  // xyz: position, w: radius (0 = point light)
-    glm::vec4 colorIntensity;
+    glm::vec4 positionRadius;  // xyz: position, w: sphere-light radius (0 = point light)
+    glm::vec4 colorIntensity;  // rgb: color, a: intensity
+    glm::vec4 cullParams;      // x: influence range (culling + attenuation), yzw: unused
 };
 
 struct LightsUBO {
     DirLightGpu sun;
-    PointLightGpu pointLights[8];
     int32_t pointCount;
+    int32_t padding[3];        // std140 rounds the block up to 16 bytes
 };
-static_assert(sizeof(LightsUBO) == 292, "LightsUBO must match the std140 layout of common/light.glsl");
+static_assert(sizeof(LightsUBO) == 48, "LightsUBO must match the std140 layout of common/light.glsl");
+static_assert(sizeof(PointLightGpu) == 48, "PointLightGpu must match the std430 layout of common/light.glsl");
+
+// Light culling grid. Keep in sync with shaders/culling/tile_common.glsl.
+constexpr uint32_t kTileSize = 16;
+constexpr uint32_t kMaxLightsPerTile = 32;
+// Capacity of the punctual light storage buffers.
+constexpr uint32_t kMaxPointLights = 256;
 
 struct Attachment {
     vk::raii::Image image = nullptr;
@@ -286,6 +295,37 @@ std::string readShaderSource(const std::string& path) {
                           includeStack, 0);
 }
 
+// Placeholder punctual lights: a 4x4 grid of coloured lights above the origin.
+// The Scene layer has no light component yet, so this array is the "light
+// collection stage" for now.
+std::vector<PointLightGpu> makeTestPointLights() {
+    const glm::vec3 palette[4] = {
+        glm::vec3(1.0f, 0.35f, 0.2f),
+        glm::vec3(0.2f, 1.0f, 0.45f),
+        glm::vec3(0.25f, 0.5f, 1.0f),
+        glm::vec3(1.0f, 0.85f, 0.3f),
+    };
+    std::vector<PointLightGpu> lights;
+    for (uint32_t z = 0; z < 4; ++z) {
+        for (uint32_t x = 0; x < 4; ++x) {
+            PointLightGpu light{};
+            light.positionRadius = glm::vec4(
+                (float)x * 3.0f - 4.5f, 1.5f, (float)z * 3.0f - 4.5f, 0.0f);
+            light.colorIntensity = glm::vec4(palette[(x + z) % 4], 12.0f);
+            light.cullParams = glm::vec4(6.0f, 0.0f, 0.0f, 0.0f);
+            lights.push_back(light);
+        }
+    }
+    return lights;
+}
+
+void uploadLights(std::pair<vk::raii::Buffer, vk::raii::DeviceMemory>& buffer,
+                  const std::vector<PointLightGpu>& lights) {
+    void* mapped = buffer.second.mapMemory(0, vk::WholeSize);
+    std::memcpy(mapped, lights.data(), lights.size() * sizeof(PointLightGpu));
+    buffer.second.unmapMemory();
+}
+
 uint32_t findGraphicsQueueFamily(const vk::raii::PhysicalDevice& physicalDevice) {
     const auto properties = physicalDevice.getQueueFamilyProperties();
     for (uint32_t i = 0; i < properties.size(); ++i) {
@@ -415,7 +455,10 @@ int main(int argc, char** argv) {
                     vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent));
     }
 
-    // Lights are static for now: one sun, no point lights.
+    // The punctual lights. Static for now; see makeTestPointLights().
+    const std::vector<PointLightGpu> pointLightsData = makeTestPointLights();
+
+    // Static for now: one sun plus the punctual light count.
     auto lightsUbo = device.createBuffer(
         sizeof(LightsUBO), vk::BufferUsageFlagBits::eUniformBuffer,
         vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -423,10 +466,23 @@ int main(int argc, char** argv) {
         LightsUBO lights{};
         lights.sun.direct = glm::vec4(-kSunDirection, 0.0f);
         lights.sun.colorIntensity = glm::vec4(kSunColor, kSunIntensity);
-        lights.pointCount = 0;
+        lights.pointCount = static_cast<int32_t>(pointLightsData.size());
         void* mapped = lightsUbo.second.mapMemory(0, vk::WholeSize);
         std::memcpy(mapped, &lights, sizeof(lights));
         lightsUbo.second.unmapMemory();
+    }
+
+    // CPU-written every frame, so one storage buffer per frame slot: the GPU
+    // may still be reading slot N while the CPU fills slot N+1. Same lifetime
+    // rule as cameraUBO (a frame snapshot).
+    std::vector<std::pair<vk::raii::Buffer, vk::raii::DeviceMemory>> pointLightsSsbo;
+    pointLightsSsbo.reserve(kInFlight);
+    for (uint32_t i = 0; i < kInFlight; ++i) {
+        pointLightsSsbo.push_back(device.createBuffer(
+            vk::DeviceSize(kMaxPointLights) * sizeof(PointLightGpu),
+            vk::BufferUsageFlagBits::eStorageBuffer,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent));
+        uploadLights(pointLightsSsbo.back(), pointLightsData);
     }
 
     const vk::Format colorFormat = vk::Format::eR16G16B16A16Sfloat; // HDR
@@ -435,19 +491,24 @@ int main(int argc, char** argv) {
     vk::Extent2D renderExtent = swapchain.getExtent();
 
     O5MDescriptorAllocator descriptorAllocator(device);
-    // set 0 is the global set (phase4-pbr.md 3.3): b0 camera, b1 lights, b2 the
-    // shadow comparison sampler (M3, not declared yet), b3 irradiance cube,
-    // b4 prefiltered cube, b5 BRDF LUT. The name predates the extra bindings.
+    // set 0 is the global frame set, bound by every lighting and culling pass:
+    // b0 camera, b1 lights, b2 the shadow comparison sampler (M3, not declared
+    // yet), b3 irradiance cube, b4 prefiltered cube, b5 BRDF LUT, b6 punctual
+    // lights. The culling passes read b0, b1 and b6 from compute shaders too,
+    // hence eCompute on those three. The handle name predates the extras.
+    const vk::ShaderStageFlags kGlobalStages =
+        vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute;
     const DescriptorSetLayoutHandle cameraLayoutHandle = 
         descriptorAllocator.createLayout(DescriptorSetLayoutDesc{
-            {0, vk::DescriptorType::eUniformBuffer, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment},
-            {1, vk::DescriptorType::eUniformBuffer, vk::ShaderStageFlagBits::eFragment},
+            {0, vk::DescriptorType::eUniformBuffer, kGlobalStages | vk::ShaderStageFlagBits::eVertex},
+            {1, vk::DescriptorType::eUniformBuffer, kGlobalStages},
             {3, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
             {4, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
             {5, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+            {6, vk::DescriptorType::eStorageBuffer, kGlobalStages},
         });
 
-    // Lighting pass, set 1: the G-buffer plus the sky cube for the background.
+    // lighting-global, set 1: the G-buffer plus the sky cube for the background.
     const DescriptorSetLayoutHandle lightingInputsLayoutHandle =
         descriptorAllocator.createLayout(DescriptorSetLayoutDesc{
             {0, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
@@ -456,7 +517,34 @@ int main(int argc, char** argv) {
             {3, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
         });
 
-    // Tonemap pass, set 0: the HDR scene.
+    // lighting-points, set 1: the G-buffer, the global lighting result and the
+    // two culling outputs.
+    const DescriptorSetLayoutHandle pointLightsInputsLayoutHandle =
+        descriptorAllocator.createLayout(DescriptorSetLayoutDesc{
+            {0, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+            {1, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+            {2, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+            {3, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+            {4, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eFragment},
+            {5, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eFragment},
+        });
+
+    // tile-depth, set 1: the depth attachment and the bounds it writes.
+    const DescriptorSetLayoutHandle tileDepthLayoutHandle =
+        descriptorAllocator.createLayout(DescriptorSetLayoutDesc{
+            {0, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute},
+        });
+
+    // tile-cull, set 1: the three culling buffers.
+    const DescriptorSetLayoutHandle tileCullLayoutHandle =
+        descriptorAllocator.createLayout(DescriptorSetLayoutDesc{
+            {0, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute},
+            {2, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute},
+        });
+
+    // Tonemap pass, set 0: the final HDR image.
     const DescriptorSetLayoutHandle tonemapLayoutHandle =
         descriptorAllocator.createLayout(DescriptorSetLayoutDesc{
             {0, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
@@ -466,13 +554,27 @@ int main(int argc, char** argv) {
         descriptorAllocator.getLayout(cameraLayoutHandle); 
     std::vector<DescriptorSet> cameraSets = descriptorAllocator.allocate(cameraLayoutHandle, kInFlight);
 
+    // b0 / b1 / b6 hold per-slot buffers. b3 / b4 / b5 need the baked cubes and
+    // are written further down, after the bake.
     for (uint32_t i = 0; i < kInFlight; ++i) {
         descriptorAllocator.writeBuffer(
             cameraSets[i], 0, vk::DescriptorType::eUniformBuffer,
                 {*cameraUBO[i].first, 0, sizeof(CameraUBO)});
+        descriptorAllocator.writeBuffer(
+            cameraSets[i], 1, vk::DescriptorType::eUniformBuffer,
+                {*lightsUbo.first, 0, sizeof(LightsUBO)});
+        descriptorAllocator.writeBuffer(
+            cameraSets[i], 6, vk::DescriptorType::eStorageBuffer,
+                {*pointLightsSsbo[i].first, 0,
+                 vk::DeviceSize(kMaxPointLights) * sizeof(PointLightGpu)});
     }
 
+    // Single instances: nothing in them is per-slot. They are rewritten on
+    // every swapchain rebuild (see writeAttachmentSets).
     DescriptorSet lightingInputsSet = descriptorAllocator.allocate(lightingInputsLayoutHandle, 1)[0];
+    DescriptorSet pointLightsInputsSet = descriptorAllocator.allocate(pointLightsInputsLayoutHandle, 1)[0];
+    DescriptorSet tileDepthSet = descriptorAllocator.allocate(tileDepthLayoutHandle, 1)[0];
+    DescriptorSet tileCullSet = descriptorAllocator.allocate(tileCullLayoutHandle, 1)[0];
     DescriptorSet tonemapSet = descriptorAllocator.allocate(tonemapLayoutHandle, 1)[0];
 
     vk::SamplerCreateInfo samplerInfo;
@@ -525,6 +627,13 @@ int main(int argc, char** argv) {
         device, colorFormat, swapchain.getExtent(),
         vk::ImageUsageFlagBits::eColorAttachment |
             vk::ImageUsageFlagBits::eSampled);
+    // Second HDR target. The graph is single-writer and there is no blending,
+    // so lighting-points cannot add its lights to hdrColor: it reads hdrColor
+    // and writes hdrFinal = hdrColor + punctual lights. Tonemap reads hdrFinal.
+    Attachment hdrFinal = createAttachment(
+        device, colorFormat, swapchain.getExtent(),
+        vk::ImageUsageFlagBits::eColorAttachment |
+            vk::ImageUsageFlagBits::eSampled);
     vk::raii::ImageView depthSampleView = device.createImageView2D(
         *depthBuffer.image, depthFormat, vk::ImageAspectFlagBits::eDepth);
     // Layout is per-image state that outlives a single graph. The runtime graph
@@ -536,12 +645,51 @@ int main(int argc, char** argv) {
     vk::ImageLayout normalLayout = vk::ImageLayout::eUndefined;
     vk::ImageLayout depthLayout = vk::ImageLayout::eUndefined;
     vk::ImageLayout hdrColorLayout = vk::ImageLayout::eUndefined;
+    vk::ImageLayout hdrFinalLayout = vk::ImageLayout::eUndefined;
     std::vector<vk::ImageLayout> backbufferLayouts(
         swapchain.getImageCount(), vk::ImageLayout::eUndefined);
-    // Descriptor sets that reference the attachments hold raw view handles, so
-    // they must be rewritten whenever the attachments are recreated. The writer
-    // is defined further down, once the sets and the baked inputs exist.
+    // Descriptor sets that reference the attachments or the culling buffers
+    // hold raw handles, so they must be rewritten whenever those are
+    // recreated. The writer is defined further down, once the sets and the
+    // baked inputs exist.
     std::function<void()> refreshAttachmentSets;
+
+    // A buffer with its dedicated memory: the buffer counterpart of Attachment.
+    struct GpuBuffer {
+        vk::raii::Buffer buffer = nullptr;
+        vk::raii::DeviceMemory memory = nullptr;
+    };
+    auto createStorageBuffer = [&](vk::DeviceSize size) {
+        auto [buffer, memory] = device.createBuffer(
+            size, vk::BufferUsageFlagBits::eStorageBuffer,
+            vk::MemoryPropertyFlagBits::eDeviceLocal);
+        return GpuBuffer{ std::move(buffer), std::move(memory) };
+    };
+
+    // The light culling grid. App-owned and imported, like the attachments:
+    // the runtime graph is rebuilt every frame, so a Created buffer would be
+    // allocated every frame along with it.
+    struct CullingBuffers {
+        vk::Extent2D tileCount{};   // tiles per axis
+        uint32_t tileTotal = 0;
+        GpuBuffer tileDepthBounds;  // vec2 per tile: linear depth min / max
+        GpuBuffer tileLightCount;   // uint per tile: lights in the tile's list
+        GpuBuffer tileLightList;    // uint per list slot: kMaxLightsPerTile per tile
+    };
+    auto tilesPerAxis = [](uint32_t pixels) { return (pixels + kTileSize - 1) / kTileSize; };
+    auto createCullingBuffers = [&](vk::Extent2D extent) {
+        CullingBuffers buffers;
+        buffers.tileCount = vk::Extent2D{ tilesPerAxis(extent.width), tilesPerAxis(extent.height) };
+        buffers.tileTotal = buffers.tileCount.width * buffers.tileCount.height;
+        buffers.tileDepthBounds = createStorageBuffer(
+            vk::DeviceSize(buffers.tileTotal) * sizeof(glm::vec2));
+        buffers.tileLightCount = createStorageBuffer(
+            vk::DeviceSize(buffers.tileTotal) * sizeof(uint32_t));
+        buffers.tileLightList = createStorageBuffer(
+            vk::DeviceSize(buffers.tileTotal) * kMaxLightsPerTile * sizeof(uint32_t));
+        return buffers;
+    };
+    CullingBuffers cullingBuffers = createCullingBuffers(swapchain.getExtent());
 
     auto recreateAttachments = [&]() {
         const vk::Extent2D extent = swapchain.getExtent();
@@ -561,6 +709,10 @@ int main(int argc, char** argv) {
             device, colorFormat, extent,
             vk::ImageUsageFlagBits::eColorAttachment |
                 vk::ImageUsageFlagBits::eSampled);
+        hdrFinal = createAttachment(
+            device, colorFormat, extent,
+            vk::ImageUsageFlagBits::eColorAttachment |
+                vk::ImageUsageFlagBits::eSampled);
         depthSampleView = device.createImageView2D(
             *depthBuffer.image, depthFormat, vk::ImageAspectFlagBits::eDepth);
 
@@ -568,8 +720,12 @@ int main(int argc, char** argv) {
         normalLayout = vk::ImageLayout::eUndefined;
         depthLayout = vk::ImageLayout::eUndefined;
         hdrColorLayout = vk::ImageLayout::eUndefined;
+        hdrFinalLayout = vk::ImageLayout::eUndefined;
         backbufferLayouts.assign(swapchain.getImageCount(),
                                  vk::ImageLayout::eUndefined);
+
+        // The tile grid follows the new extent.
+        cullingBuffers = createCullingBuffers(extent);
 
         if (refreshAttachmentSets) {
             refreshAttachmentSets();
@@ -1035,13 +1191,9 @@ int main(int argc, char** argv) {
     vk::ImageLayout brdfLutLayout = vk::ImageLayout::eColorAttachmentOptimal;
 
     // --- runtime sets: fill in what only exists after the bake ---------------
-    // set 0 (the "camera" set) carries the whole global block: b1 lights, b3
-    // irradiance, b4 prefiltered, b5 BRDF LUT. b0 was written when the set was
-    // allocated. Static for now: written once, never touched again.
+    // set 0 b3 / b4 / b5 are the baked cubes. b0, b1 and b6 were written when
+    // the sets were allocated. Static for now: written once, never touched again.
     for (uint32_t i = 0; i < kInFlight; ++i) {
-        descriptorAllocator.writeBuffer(
-            cameraSets[i], 1, vk::DescriptorType::eUniformBuffer,
-            { *lightsUbo.first, 0, sizeof(LightsUBO) });
         descriptorAllocator.writeImage(
             cameraSets[i], 3, vk::DescriptorType::eCombinedImageSampler,
             *bakedEnvironment.irradianceCube.view, sampler);
@@ -1053,44 +1205,79 @@ int main(int argc, char** argv) {
             *bakedEnvironment.brdfLUT.view, sampler);
     }
 
-    // The attachment sets hold raw view handles, so a swapchain rebuild (which
-    // recreates every attachment) must rewrite them. Rewriting in place is
-    // safe: the rebuild only runs with the queue idle (O5MSwapchain::rebuild).
+    // Every set that holds raw handles of the attachments or of the culling
+    // buffers, i.e. everything but the per-slot set 0. A swapchain rebuild
+    // recreates all of them, so it must rewrite these sets. Rewriting in place
+    // is safe: the rebuild only runs with the queue idle (O5MSwapchain::rebuild).
     auto writeAttachmentSets = [&]() {
-        descriptorAllocator.writeImage(
-            lightingInputsSet, 0, vk::DescriptorType::eCombinedImageSampler,
-            *sceneColor.view, sampler);
-        descriptorAllocator.writeImage(
-            lightingInputsSet, 1, vk::DescriptorType::eCombinedImageSampler,
-            *normalBuffer.view, sampler);
-        descriptorAllocator.writeImage(
-            lightingInputsSet, 2, vk::DescriptorType::eCombinedImageSampler,
-            *depthSampleView, sampler);
-        descriptorAllocator.writeImage(
-            lightingInputsSet, 3, vk::DescriptorType::eCombinedImageSampler,
-            *bakedEnvironment.skyCube.view, sampler);
-        descriptorAllocator.writeImage(
-            tonemapSet, 0, vk::DescriptorType::eCombinedImageSampler,
-            *hdrColor.view, sampler);
+        const vk::DescriptorType kImage = vk::DescriptorType::eCombinedImageSampler;
+        const vk::DescriptorType kStorage = vk::DescriptorType::eStorageBuffer;
+        const vk::DeviceSize kCountBytes =
+            vk::DeviceSize(cullingBuffers.tileTotal) * sizeof(uint32_t);
+
+        // lighting-global, set 1
+        descriptorAllocator.writeImage(lightingInputsSet, 0, kImage, *sceneColor.view, sampler);
+        descriptorAllocator.writeImage(lightingInputsSet, 1, kImage, *normalBuffer.view, sampler);
+        descriptorAllocator.writeImage(lightingInputsSet, 2, kImage, *depthSampleView, sampler);
+        descriptorAllocator.writeImage(lightingInputsSet, 3, kImage, *bakedEnvironment.skyCube.view, sampler);
+
+        // lighting-points, set 1
+        descriptorAllocator.writeImage(pointLightsInputsSet, 0, kImage, *sceneColor.view, sampler);
+        descriptorAllocator.writeImage(pointLightsInputsSet, 1, kImage, *normalBuffer.view, sampler);
+        descriptorAllocator.writeImage(pointLightsInputsSet, 2, kImage, *depthSampleView, sampler);
+        descriptorAllocator.writeImage(pointLightsInputsSet, 3, kImage, *hdrColor.view, sampler);
+        descriptorAllocator.writeBuffer(pointLightsInputsSet, 4, kStorage,
+            { *cullingBuffers.tileLightCount.buffer, 0, kCountBytes });
+        descriptorAllocator.writeBuffer(pointLightsInputsSet, 5, kStorage,
+            { *cullingBuffers.tileLightList.buffer, 0, vk::WholeSize });
+
+        // tile-depth, set 1
+        descriptorAllocator.writeImage(tileDepthSet, 0, kImage, *depthSampleView, sampler);
+        descriptorAllocator.writeBuffer(tileDepthSet, 1, kStorage,
+            { *cullingBuffers.tileDepthBounds.buffer, 0,
+              vk::DeviceSize(cullingBuffers.tileTotal) * sizeof(glm::vec2) });
+
+        // tile-cull, set 1
+        descriptorAllocator.writeBuffer(tileCullSet, 0, kStorage,
+            { *cullingBuffers.tileDepthBounds.buffer, 0, vk::WholeSize });
+        descriptorAllocator.writeBuffer(tileCullSet, 1, kStorage,
+            { *cullingBuffers.tileLightCount.buffer, 0, vk::WholeSize });
+        descriptorAllocator.writeBuffer(tileCullSet, 2, kStorage,
+            { *cullingBuffers.tileLightList.buffer, 0, vk::WholeSize });
+
+        // tonemap, set 0
+        descriptorAllocator.writeImage(tonemapSet, 0, kImage, *hdrFinal.view, sampler);
     };
     writeAttachmentSets();
     refreshAttachmentSets = writeAttachmentSets;
 
     // --- runtime pipelines --------------------------------------------------
-    // Both fullscreen passes share quad.vert and render into a format that is
-    // fixed for the process (HDR target / swapchain format). The shader
-    // modules are only needed until the pipelines exist, so they die with
-    // this scope.
+    // Every pipeline here is fixed for the process: the fullscreen passes
+    // render into formats that never change (HDR target / swapchain format)
+    // and the compute passes have no attachments at all. Each one binds set 0
+    // (the global frame set) plus its own private set 1, except tonemap which
+    // needs nothing but its input. The shader modules are only needed until
+    // the pipelines exist, so they die with the scope below.
+    const auto layoutOf = [&](DescriptorSetLayoutHandle handle) {
+        return descriptorAllocator.getLayout(handle);
+    };
     auto lightingPipeline = std::make_unique<O5MPipeline>(device, O5MPipelineSpec{
         .colorFormats = { colorFormat },
-        .setLayouts = {
-            descriptorAllocator.getLayout(cameraLayoutHandle),
-            descriptorAllocator.getLayout(lightingInputsLayoutHandle),
-        },
+        .setLayouts = { layoutOf(cameraLayoutHandle), layoutOf(lightingInputsLayoutHandle) },
+    });
+    auto pointLightsPipeline = std::make_unique<O5MPipeline>(device, O5MPipelineSpec{
+        .colorFormats = { colorFormat },
+        .setLayouts = { layoutOf(cameraLayoutHandle), layoutOf(pointLightsInputsLayoutHandle) },
     });
     auto tonemapPipeline = std::make_unique<O5MPipeline>(device, O5MPipelineSpec{
         .colorFormats = { swapchain.getFormat() },
-        .setLayouts = { descriptorAllocator.getLayout(tonemapLayoutHandle) },
+        .setLayouts = { layoutOf(tonemapLayoutHandle) },
+    });
+    auto tileDepthPipeline = std::make_unique<O5MPipeline>(device, O5MPipelineSpec{
+        .setLayouts = { layoutOf(cameraLayoutHandle), layoutOf(tileDepthLayoutHandle) },
+    });
+    auto tileCullPipeline = std::make_unique<O5MPipeline>(device, O5MPipelineSpec{
+        .setLayouts = { layoutOf(cameraLayoutHandle), layoutOf(tileCullLayoutHandle) },
     });
     {
         auto loadShader = [&](O5MShaderResource& shader, const char* file) {
@@ -1100,15 +1287,30 @@ int main(int argc, char** argv) {
         };
         O5MShaderResource fullscreenVert("quad.vert", vk::ShaderStageFlagBits::eVertex, device);
         O5MShaderResource lightingFrag("pbr_lighting.frag", vk::ShaderStageFlagBits::eFragment, device);
+        O5MShaderResource pointLightsFrag("pbr_point_lights.frag", vk::ShaderStageFlagBits::eFragment, device);
         O5MShaderResource tonemapFrag("tonemap.frag", vk::ShaderStageFlagBits::eFragment, device);
+        O5MShaderResource tileDepthComp("tile_depth.glsl", vk::ShaderStageFlagBits::eCompute, device);
+        O5MShaderResource tileCullComp("tile_light_cull.glsl", vk::ShaderStageFlagBits::eCompute, device);
         loadShader(fullscreenVert, "fullscreen/quad.vert");
         loadShader(lightingFrag, "pbr/pbr_lighting.frag");
+        loadShader(pointLightsFrag, "pbr/pbr_point_lights.frag");
         loadShader(tonemapFrag, "fullscreen/tonemap.frag");
+        loadShader(tileDepthComp, "culling/tile_depth.glsl");
+        loadShader(tileCullComp, "culling/tile_light_cull.glsl");
         lightingPipeline->createPipeline(
             fullscreenVert.getShaderModule(), lightingFrag.getShaderModule());
+        pointLightsPipeline->createPipeline(
+            fullscreenVert.getShaderModule(), pointLightsFrag.getShaderModule());
         tonemapPipeline->createPipeline(
             fullscreenVert.getShaderModule(), tonemapFrag.getShaderModule());
+        tileDepthPipeline->createComputePipeline(tileDepthComp.getShaderModule());
+        tileCullPipeline->createComputePipeline(tileCullComp.getShaderModule());
     }
+
+    std::cout << "[ok] light culling: " << cullingBuffers.tileCount.width << "x"
+              << cullingBuffers.tileCount.height << " tiles of " << kTileSize << "px, "
+              << pointLightsData.size() << " punctual lights (max " << kMaxPointLights
+              << ", " << kMaxLightsPerTile << " per tile)\n";
 
     bool runtimeGraphDumped = false;
 
@@ -1217,6 +1419,20 @@ int main(int argc, char** argv) {
             vk::BufferUsageFlagBits::eUniformBuffer
         );
 
+        // The punctual lights are a frame snapshot like the camera UBO: the
+        // buffer of this frame's slot, filled before the graph is built.
+        std::string pointLightsName = "pointLights";
+        const vk::DeviceSize pointLightsBytes =
+            vk::DeviceSize(kMaxPointLights) * sizeof(PointLightGpu);
+        ResourceInfo pointLightsInfo(
+            pointLightsName, pointLightsBytes, ResourceSource::Imported);
+        graph->importBuffer(
+            pointLightsName,
+            *pointLightsSsbo[frame].first,
+            pointLightsBytes,
+            vk::BufferUsageFlagBits::eStorageBuffer
+        );
+
         std::string hdrColorName = "hdrColor";
         ResourceInfo hdrColorInfo(hdrColorName, extent, hdrColor.format,
                                   ResourceSource::Imported);
@@ -1229,6 +1445,20 @@ int main(int argc, char** argv) {
             vk::ImageUsageFlagBits::eColorAttachment |
                 vk::ImageUsageFlagBits::eSampled,
             hdrColorLayout
+        );
+
+        std::string hdrFinalName = "hdrFinal";
+        ResourceInfo hdrFinalInfo(hdrFinalName, extent, hdrFinal.format,
+                                  ResourceSource::Imported);
+        graph->importTexture(
+            hdrFinalName,
+            *hdrFinal.image,
+            *hdrFinal.view,
+            hdrFinal.format,
+            extent,
+            vk::ImageUsageFlagBits::eColorAttachment |
+                vk::ImageUsageFlagBits::eSampled,
+            hdrFinalLayout
         );
 
         // Baked IBL inputs. They are imported, not owned: the runtime graph
@@ -1267,6 +1497,44 @@ int main(int argc, char** argv) {
             *bakedEnvironment.brdfLUT.view, lutFormat, brdfLutExtent,
             vk::ImageUsageFlagBits::eSampled, brdfLutLayout);
 
+        // Light culling buffers. App-owned and imported; the graph only checks
+        // that an imported resource supports the use a pass declares.
+        std::string tileDepthBoundsName = "tileDepthBounds";
+        const vk::DeviceSize tileDepthBoundsBytes =
+            vk::DeviceSize(cullingBuffers.tileTotal) * sizeof(glm::vec2);
+        ResourceInfo tileDepthBoundsInfo(
+            tileDepthBoundsName, tileDepthBoundsBytes, ResourceSource::Imported);
+        graph->importBuffer(
+            tileDepthBoundsName,
+            *cullingBuffers.tileDepthBounds.buffer,
+            tileDepthBoundsBytes,
+            vk::BufferUsageFlagBits::eStorageBuffer
+        );
+
+        std::string tileLightCountName = "tileLightCount";
+        const vk::DeviceSize tileLightCountBytes =
+            vk::DeviceSize(cullingBuffers.tileTotal) * sizeof(uint32_t);
+        ResourceInfo tileLightCountInfo(
+            tileLightCountName, tileLightCountBytes, ResourceSource::Imported);
+        graph->importBuffer(
+            tileLightCountName,
+            *cullingBuffers.tileLightCount.buffer,
+            tileLightCountBytes,
+            vk::BufferUsageFlagBits::eStorageBuffer
+        );
+
+        std::string tileLightListName = "tileLightList";
+        const vk::DeviceSize tileLightListBytes =
+            vk::DeviceSize(cullingBuffers.tileTotal) * kMaxLightsPerTile * sizeof(uint32_t);
+        ResourceInfo tileLightListInfo(
+            tileLightListName, tileLightListBytes, ResourceSource::Imported);
+        graph->importBuffer(
+            tileLightListName,
+            *cullingBuffers.tileLightList.buffer,
+            tileLightListBytes,
+            vk::BufferUsageFlagBits::eStorageBuffer
+        );
+
         (void)visible;  // TODO(M1c): fill the collection stage + VB/IB imports
 
         graph->markOutput(backbufferInfo.handle);
@@ -1300,11 +1568,52 @@ int main(int argc, char** argv) {
                 O5MPipeline::end(cmd);
             });
 
-        // 2. PBR lighting: reconstruct view-space position from depth, shade
-        //    direct + IBL, write HDR. The skybox is folded in here on purpose:
-        //    the graph is single-writer, so a separate skybox pass could not
-        //    also write hdrColor without blend support.
-        graph->addGraphicPass("pbr-lighting",
+        // 2. tile-depth (compute): one 16x16 thread group per screen tile,
+        //    reduces the tile's depth to a (min, max) pair.
+        graph->addComputePass("tile-depth",
+            [depthInfo, cameraInfo, tileDepthBoundsInfo](O5MPassBuilder& builder) mutable {
+                builder.read(depthInfo, TexRead::Sampled);
+                builder.read(cameraInfo, BufRead::Uniform);
+                builder.write(tileDepthBoundsInfo, BufWrite::Storage);
+            },
+            [tileDepthPipeline = tileDepthPipeline.get(), set0 = cameraSets[frame],
+             set1 = tileDepthSet, tileCount = cullingBuffers.tileCount](
+                O5MRenderContext&, vk::raii::CommandBuffer& cmd) {
+                tileDepthPipeline->bindPipeline(cmd);
+                tileDepthPipeline->bindDescriptorSets(
+                    cmd, 0, std::array<vk::DescriptorSet, 2>{ set0.set, set1.set });
+                // local_size is 16x16 (tile_depth.glsl): one group per tile.
+                cmd.dispatch(tileCount.width, tileCount.height, 1);
+            });
+
+        // 3. tile-cull (compute): one thread group per tile, tests every
+        //    punctual light against the tile's frustum and lists the survivors.
+        graph->addComputePass("tile-cull",
+            [tileDepthBoundsInfo, cameraInfo, lightsInfo, pointLightsInfo,
+             tileLightCountInfo, tileLightListInfo](O5MPassBuilder& builder) mutable {
+                builder.read(tileDepthBoundsInfo, BufRead::Storage);
+                builder.read(cameraInfo, BufRead::Uniform);
+                builder.read(lightsInfo, BufRead::Uniform);
+                builder.read(pointLightsInfo, BufRead::Storage);
+                builder.write(tileLightCountInfo, BufWrite::Storage);
+                builder.write(tileLightListInfo, BufWrite::Storage);
+            },
+            [tileCullPipeline = tileCullPipeline.get(), set0 = cameraSets[frame],
+             set1 = tileCullSet, tileCount = cullingBuffers.tileCount](
+                O5MRenderContext&, vk::raii::CommandBuffer& cmd) {
+                tileCullPipeline->bindPipeline(cmd);
+                tileCullPipeline->bindDescriptorSets(
+                    cmd, 0, std::array<vk::DescriptorSet, 2>{ set0.set, set1.set });
+                // local_size is 64 (tile_light_cull.glsl): one group per tile.
+                cmd.dispatch(tileCount.width, tileCount.height, 1);
+            });
+
+        // 4. lighting-global: the lights that need no culling -- sun (shadowed
+        //    from M3 on) + IBL -- plus the sky where nothing was drawn. Writes
+        //    HDR into hdrColor. The skybox is folded in here on purpose: the
+        //    graph is single-writer, so a separate skybox pass could not also
+        //    write hdrColor.
+        graph->addGraphicPass("lighting-global",
             [sceneColorInfo, normalInfo, depthInfo, hdrColorInfo, cameraInfo,
              lightsInfo, skyCubeInfo, irradianceInfo, prefilteredInfo, brdfLutInfo](
                 O5MPassBuilder& builder) mutable {
@@ -1330,8 +1639,8 @@ int main(int argc, char** argv) {
                 O5MPipeline::begin(cmd, beginInfo);
 
                 // set 0: camera + lights + IBL. set 1: G-buffer + sky cube.
-                // The pipeline outlives the frame loop, so the raw pointer is
-                // valid for as long as this lambda can run.
+                // The pipelines outlive the frame loop, so the raw pointers in
+                // the record lambdas are valid for as long as they can run.
                 lightingPipeline->bindPipeline(cmd);
                 lightingPipeline->bindDescriptorSets(
                     cmd, 0, std::array<vk::DescriptorSet, 2>{ set0.set, set1.set });
@@ -1340,11 +1649,49 @@ int main(int argc, char** argv) {
                 O5MPipeline::end(cmd);
             });
 
-        // 3. Tonemap: HDR -> swapchain. This is also where M5's debug views
-        //    are picked (data views before, scene views after tonemap).
-        graph->addGraphicPass("tonemap",
-            [hdrColorInfo, backbufferInfo](O5MPassBuilder& builder) mutable {
+        // 5. lighting-points: the culled punctual lights, added on top of
+        //    lighting-global. hdrColor cannot be written by two passes
+        //    (single-writer graph) and there is no blending, so this pass reads
+        //    hdrColor and writes the sum into a second HDR target.
+        graph->addGraphicPass("lighting-points",
+            [sceneColorInfo, normalInfo, depthInfo, hdrColorInfo, hdrFinalInfo,
+             cameraInfo, pointLightsInfo, tileLightCountInfo, tileLightListInfo](
+                O5MPassBuilder& builder) mutable {
+                builder.read(sceneColorInfo, TexRead::Sampled);
+                builder.read(normalInfo, TexRead::Sampled);
+                builder.read(depthInfo, TexRead::Sampled);
                 builder.read(hdrColorInfo, TexRead::Sampled);
+                builder.read(cameraInfo, BufRead::Uniform);
+                builder.read(pointLightsInfo, BufRead::Storage);
+                builder.read(tileLightCountInfo, BufRead::Storage);
+                builder.read(tileLightListInfo, BufRead::Storage);
+                builder.write(hdrFinalInfo, TexWrite::ColorStore);
+            },
+            [hdrFinalInfo, extent, pointLightsPipeline = pointLightsPipeline.get(),
+             set0 = cameraSets[frame], set1 = pointLightsInputsSet](
+                O5MRenderContext& context, vk::raii::CommandBuffer& cmd) {
+                O5MBeginInfo beginInfo{};
+                beginInfo.colorViews = {
+                    context.getImageView(hdrFinalInfo.handle)
+                };
+                beginInfo.extent = extent;
+                // Every pixel is written, the previous content is not needed.
+                beginInfo.colorLoadOp = vk::AttachmentLoadOp::eDontCare;
+                O5MPipeline::begin(cmd, beginInfo);
+
+                pointLightsPipeline->bindPipeline(cmd);
+                pointLightsPipeline->bindDescriptorSets(
+                    cmd, 0, std::array<vk::DescriptorSet, 2>{ set0.set, set1.set });
+                cmd.draw(3, 1, 0, 0);  // fullscreen triangle
+
+                O5MPipeline::end(cmd);
+            });
+
+        // 6. Tonemap: hdrFinal -> swapchain. This is also where M5's debug
+        //    views are picked (data views before, scene views after tonemap).
+        graph->addGraphicPass("tonemap",
+            [hdrFinalInfo, backbufferInfo](O5MPassBuilder& builder) mutable {
+                builder.read(hdrFinalInfo, TexRead::Sampled);
                 builder.write(backbufferInfo, TexWrite::Present);
             },
             [backbufferInfo, extent, tonemapPipeline = tonemapPipeline.get(),
@@ -1431,10 +1778,11 @@ int main(int argc, char** argv) {
 
         // Last use of each persistent image in the runtime graph (mirror of
         // the pass declarations above). The next frame imports from here.
-        sceneColorLayout = vk::ImageLayout::eShaderReadOnlyOptimal;   // lighting
-        normalLayout = vk::ImageLayout::eShaderReadOnlyOptimal;       // lighting
-        depthLayout = vk::ImageLayout::eShaderReadOnlyOptimal;        // lighting
-        hdrColorLayout = vk::ImageLayout::eShaderReadOnlyOptimal;     // tonemap
+        sceneColorLayout = vk::ImageLayout::eShaderReadOnlyOptimal;   // lighting-points
+        normalLayout = vk::ImageLayout::eShaderReadOnlyOptimal;       // lighting-points
+        depthLayout = vk::ImageLayout::eShaderReadOnlyOptimal;        // lighting-points
+        hdrColorLayout = vk::ImageLayout::eShaderReadOnlyOptimal;     // lighting-points
+        hdrFinalLayout = vk::ImageLayout::eShaderReadOnlyOptimal;     // tonemap
         backbufferLayouts[imageIndex] = vk::ImageLayout::ePresentSrcKHR;  // exit
 
         // Baked inputs were only "General"/"ColorAttachment" right after the

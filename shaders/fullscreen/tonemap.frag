@@ -1,15 +1,15 @@
 #version 450
 
-// Tonemap: the HDR scene (hdrColor) to the swapchain. Skeleton only -- the
-// exposure and the curve are yours.
+// Tonemap: the HDR scene (hdrFinal, the output of lighting-points) to the
+// swapchain. Skeleton only -- the exposure and the curve are yours.
 
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 outColor;
 
-layout(set = 0, binding = 0) uniform sampler2D uHdrColor;
+layout(set = 0, binding = 0) uniform sampler2D uHdrFinal;
 
 void main() {
-    vec3 hdr = texture(uHdrColor, vUV).rgb;
+    vec3 hdr = texture(uHdrFinal, vUV).rgb;
 
     // TODO(you): exposure, then the tonemap curve (ACES / Reinhard). Values
     //   above 1.0 are simply clipped until then.
