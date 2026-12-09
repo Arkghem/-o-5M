@@ -8,12 +8,22 @@ layout(location = 0) out vec4 outColor;
 
 layout(set = 0, binding = 0) uniform sampler2D uHdrFinal;
 
+const float startCompression = 0.8 - 0.04; // 0.76
+const float desaturation = 0.15;
 void main() {
     vec3 hdr = texture(uHdrFinal, vUV).rgb;
+    float x = min(color.r, min(color.g, color.b));
+    float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;   // x - x²/(4·0.04)
+    hdr -= offset;
 
-    // TODO(you): exposure, then the tonemap curve (ACES / Reinhard). Values
-    //   above 1.0 are simply clipped until then.
+    float peak = max(color.r, max(color.g, color.b));
+    if (peak < startCompression) return hdr;
 
-    // The swapchain is an sRGB format: the hardware encodes this linear value.
-    outColor = vec4(hdr, 1.0);
+    const float d = 1. - startCompression;
+    float newPeak = 1. - d * d / (peak + d - startCompression);
+
+    hdr *= newPeak / peak;
+    float g = 1. - 1. / (desaturation * (peak - newPeak) + 1.);
+
+    outColor = vec4(mix(hdr, newPeak * vec3(1, 1, 1), g), 1.0);
 }
