@@ -5,6 +5,16 @@
 // do. Both are read from fragment and compute shaders, so the stage flags of
 // these bindings include eCompute (see apps/pbr_verify.cpp).
 
+// Same conventions as PointLight below. direction_inner.w is the cosine of
+// the inner cone half-angle; the outer cosine is cull_params.y (inner >= outer).
+// Four vec4 = 64 bytes, std430-friendly.
+struct SpotLight {
+     vec4 position_radius;   // xyz position, w sphere radius (0 = point light)
+     vec4 direction_inner;   // xyz unit cone axis, w cos(inner half-angle)
+     vec4 color_intensity;   // rgb color, a intensity
+     vec4 cull_params;       // x influence range, y cos(outer half-angle), zw unused
+};
+
 struct DirLight { vec4 direct; vec4 color_intensity; };
 
 // position_radius.w is the M2.5 sphere-light radius (0 = point light).
