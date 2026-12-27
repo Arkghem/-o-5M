@@ -2,6 +2,10 @@
 
 #include "Renderer/O5MMaterialTable.h"
 
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
 O5MMaterialTable::O5MMaterialTable(
     O5MDevice& device,
     O5MDescriptorAllocator& descAllocator,
@@ -60,16 +64,29 @@ O5MMaterialTable::O5MMaterialTable(
      };
 
      m_sampler = std::move(vk::raii::Sampler(m_device.getDevice(), samplerInfo));
+
+     m_whiteDummy = makeDummy(m_device, {255, 255, 255, 255});
+     m_normalDummy = makeDummy(m_device, {128, 128, 255, 255});
 }
 
 void O5MMaterialTable::add(O5MMaterialResource *resource) {
-    assert(m_materials.size() < kCapacity && "Material table exceeds capacity");
+    // assert() would be compiled out in Release and the overflow below is UB.
+    if (resource == nullptr) {
+        throw std::invalid_argument("O5MMaterialTable::add: null material");
+    }
+    if (contains(resource)) {
+        throw std::invalid_argument("O5MMaterialTable::add: material '" + resource->getName() +
+                                    "' is already in the table");
+    }
+    if (m_materials.size() >= kCapacity) {
+        throw std::out_of_range("O5MMaterialTable: more than " + std::to_string(kCapacity) +
+                                " materials (kMaterialTableCapacity in common/material.glsl)");
+    }
 
     const uint32_t index = static_cast<uint32_t>(m_materials.size());
 
     m_materials.push_back(resource);
     m_idToIndex[resource->getResourceId()] = index;
-    m_params[index] = resource->getMaterialParams();
 
     auto& textures = resource->getTextures();
     auto baseColorView = textures.baseColor ? textures.baseColor->getImageView() : nullptr;
@@ -78,42 +95,73 @@ void O5MMaterialTable::add(O5MMaterialResource *resource) {
     auto occlusionView = textures.occlusion ? textures.occlusion->getImageView() : nullptr;
     auto emissiveView = textures.emissive ? textures.emissive->getImageView() : nullptr;
 
-    auto writeTex = [&](uint32_t binding, vk::ImageView& view) {
-        if (view != nullptr) {
-            m_descAllocator.writeImage(
-                m_textureSets[index],
-                binding,
-                vk::DescriptorType::eCombinedImageSampler,
-                view,
-                m_sampler
-            );
-        } else {
-            m_descAllocator.writeImage(
-                m_textureSets[index],
-                binding,
-                vk::DescriptorType::eCombinedImageSampler,
-                nullptr,
-                nullptr
-            );
-        }
+    auto writeTex = [&](uint32_t binding, vk::ImageView& view, const O5MMaterialTableDummy& dummy) {
+        // A missing texture binds its 1x1 neutral dummy (P4 decision 2), never
+        // a null view: core validation rejects those without nullDescriptor.
+        m_descAllocator.writeImage(
+            m_textureSets[index],
+            binding,
+            vk::DescriptorType::eCombinedImageSampler,
+            view != nullptr ? view : *dummy.m_view,
+            m_sampler
+        );
     };
 
-    writeTex(0, baseColorView);
-    writeTex(1, metallicRoughnessView);
-    writeTex(2, normalView);
-    writeTex(3, occlusionView);
-    writeTex(4, emissiveView);
+    writeTex(0, baseColorView, *m_whiteDummy);
+    writeTex(1, metallicRoughnessView, *m_whiteDummy);   // factors multiply the texel: white is neutral
+    writeTex(2, normalView, *m_normalDummy);             // (0.5, 0.5, 1) = +Z in tangent space
+    writeTex(3, occlusionView, *m_whiteDummy);
+    writeTex(4, emissiveView, *m_whiteDummy);
+}
+
+std::unique_ptr<O5MMaterialTable::O5MMaterialTableDummy> O5MMaterialTable::makeDummy(
+    O5MDevice& device, const std::array<uint8_t, 4>& rgba) {
+    // Upload path is the same one O5MTextureResource uses: staging copy, then
+    // a one-time copyBufferToImage (which leaves the image ShaderReadOnly).
+    const vk::Format format = vk::Format::eR8G8B8A8Unorm;
+    auto dummy = std::make_unique<O5MMaterialTableDummy>();
+
+    auto [staging, stagingMemory] = device.createBuffer(
+        rgba.size(),
+        vk::BufferUsageFlagBits::eTransferSrc,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent
+    );
+    void* mapped = stagingMemory.mapMemory(0, vk::WholeSize);
+    std::memcpy(mapped, rgba.data(), rgba.size());
+    stagingMemory.unmapMemory();
+
+    auto [image, memory] = device.createImage2D(
+        format,
+        vk::Extent2D{1u, 1u},
+        1,
+        vk::ImageTiling::eOptimal,
+        vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+        vk::MemoryPropertyFlagBits::eDeviceLocal
+    );
+    device.copyBufferToImage(staging, image, format, vk::Extent2D{1u, 1u});
+
+    dummy->m_view = device.createImageView2D(*image, format);
+    dummy->m_image = std::move(image);
+    dummy->m_memory = std::move(memory);
+    return dummy;
+}
+
+bool O5MMaterialTable::contains(const O5MMaterialResource *handle) const {
+    return handle != nullptr && m_idToIndex.contains(handle->getResourceId());
 }
 
 uint32_t O5MMaterialTable::indexOf(const O5MMaterialResource *handle) const {
-    auto it = m_idToIndex.find(handle->getResourceId());
-    if (it != m_idToIndex.end()) {
-        return it->second;
+    if (!contains(handle)) {
+        throw std::out_of_range("Material not found in table");
     }
-    throw std::out_of_range("Material not found in table");
+    return m_idToIndex.find(handle->getResourceId())->second;
 }
 
 void O5MMaterialTable::upload(uint32_t frameSlot) {
+    // Re-read every frame: the app may call setMaterialParams() at any time.
+    for (size_t i = 0; i < m_materials.size(); ++i) {
+        m_params[i] = m_materials[i]->getMaterialParams();
+    }
     void* data = m_paramBuffers[frameSlot].second.mapMemory(0, vk::WholeSize);
     memcpy(data, m_params.data(), sizeof(O5MMaterialResource::MaterialParamsGLSL) * kCapacity);
     m_paramBuffers[frameSlot].second.unmapMemory();

@@ -118,6 +118,13 @@ namespace O5MRendergraphNS {
         vk::Format format;
         vk::ImageUsageFlags usage;
         vk::ImageLayout initalLayout = vk::ImageLayout::eUndefined;
+        // Stage scope of whatever last touched an IMPORTED image outside this
+        // graph; the first barrier baked for it starts from here. eTopOfPipe
+        // (default) means "nothing to synchronize with", which is right for
+        // images only this application's own submissions touch. A swapchain
+        // image must name the acquire semaphore's wait stage instead: the
+        // presentation engine's access is ordered only by that wait.
+        vk::PipelineStageFlags initalStages = vk::PipelineStageFlagBits::eTopOfPipe;
     };
 
     //maybe we need to expose an api to create 'ResourceInfo' for user.

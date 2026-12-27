@@ -20,11 +20,13 @@ ResourceHandle O5MRendergraph::importTexture(
     vk::Format format,
     vk::Extent2D extent,
     vk::ImageUsageFlags actualUsage,
-    vk::ImageLayout currentLayout
+    vk::ImageLayout currentLayout,
+    vk::PipelineStageFlags currentStages
 ) {
     ResourceInfo info(debugName, extent, format, ResourceSource::Imported);
     std::get<ImageInfo>(info.info).usage = actualUsage;
     std::get<ImageInfo>(info.info).initalLayout = currentLayout;
+    std::get<ImageInfo>(info.info).initalStages = currentStages;
     addResourceInfo(info);
 
     PhysicalResource physical = {
@@ -375,12 +377,18 @@ void O5MRendergraph::compile(void) {
     for (auto& [handle, info] : m_resourceInfos) {
         // only images have a layout; buffers start with no layout state.
         // eTopOfPipe: old-style pipelineBarrier requires a non-zero srcStageMask.
+        // Imported images may declare a real external stage scope instead
+        // (swapchain images: the acquire wait stage), see ImageInfo::initalStages.
         const vk::ImageLayout initialLayout =
             info.kind == ResourceKind::Image
                 ? std::get<ImageInfo>(info.info).initalLayout
                 : vk::ImageLayout::eUndefined;
+        const vk::PipelineStageFlags initialStages =
+            info.kind == ResourceKind::Image
+                ? std::get<ImageInfo>(info.info).initalStages
+                : vk::PipelineStageFlagBits::eTopOfPipe;
         m_stateRecords[handle].fill(SyncScope{
-            .stages = vk::PipelineStageFlagBits::eTopOfPipe,
+            .stages = initialStages,
             .access = vk::AccessFlagBits::eNone,
             .layout = initialLayout
         });

@@ -1,27 +1,23 @@
 #ifndef O5M_LIGHT_TYPES_H
 #define O5M_LIGHT_TYPES_H
 
+// LTC Based, need to sample shadow map.
+//
 #include <cstdint>
 
 #include <glm/glm.hpp>
-
-// Host mirrors of the layouts in shaders/common/light.glsl. Keep the field
-// order and sizes in sync: the GPU shaders decode these buffers directly.
 
 struct O5MDirLight {
     glm::vec4 direct;          // xyz: direction the light travels, w: unused
     glm::vec4 colorIntensity;  // rgb: color, a: intensity
 };
 
-// positionRadius.w is the M2.5 sphere-light radius (0 = point light).
-// cullParams.x is the influence range, used by culling and attenuation.
 struct O5MPointLight {
     glm::vec4 positionRadius;  // xyz: position, w: sphere-light radius
     glm::vec4 colorIntensity;  // rgb: color, a: intensity
     glm::vec4 cullParams;      // x: influence range, yzw: unused
 };
 
-// directionInner.w is cos(inner half-angle); cullParams.y is cos(outer).
 struct O5MSpotLight {
     glm::vec4 positionRadius;  // xyz: position, w: sphere-light radius
     glm::vec4 directionInner;  // xyz: unit cone axis, w: cos(inner half-angle)
@@ -29,12 +25,6 @@ struct O5MSpotLight {
     glm::vec4 cullParams;      // x: influence range, y: cos(outer half-angle)
 };
 
-// Rectangular area light (one quad). The emitter faces the direction
-// normalize(cross(halfExtentX, halfExtentY)); a single-sided light illuminates
-// only the half-space on that side. The rectangle's corners are
-// center +/- halfExtentX +/- halfExtentY, so a bounding sphere of radius
-// length(halfExtentX) + length(halfExtentY) conservatively encloses it.
-// Mirrors common/light.glsl AreaLight (std430, five vec4 = 80 bytes).
 struct O5MAreaLight {
     glm::vec4 positionRadius;  // xyz: center, w: bounding sphere radius (culling)
     glm::vec4 halfExtentX;     // xyz: half-width vector along local X
@@ -43,10 +33,6 @@ struct O5MAreaLight {
     glm::vec4 params;          // x: two-sided (0/1), yzw: reserved
 };
 
-// Builds an area light from a center, two world-space axes and full width /
-// height. The axes are normalized here; the emitter faces
-// normalize(cross(axisX, axisY)). Pass twoSided = true for a double-sided
-// emitter. See docs/phase4-area-lights-ltc.md for the shading convention.
 inline O5MAreaLight makeRectAreaLight(
     const glm::vec3& center,
     const glm::vec3& axisX,
@@ -76,6 +62,7 @@ struct O5MLightsHeader {
     O5MDirLight sun;
     int32_t pointCount;
     int32_t areaCount;
+    // wait for spotlight.
     int32_t padding[2];
 };
 

@@ -18,6 +18,9 @@ struct O5MDrawItem {
     // Non-owning frame snapshot. Resolved once in the collect stage; the
     // resource must stay alive until this frame's fence is signalled.
     const O5MMaterialResource* material = nullptr;
+    // Index of `material` in O5MMaterialTable, resolved by the collect stage so
+    // the record stage never dereferences the pointer (push constant materialIndex).
+    uint32_t materialIndex = 0;
 };
 
 using O5MDrawList = std::vector<O5MDrawItem>;

@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <vulkan/vulkan.hpp>
 #include <vulkan/vulkan_raii.hpp>
@@ -11,9 +12,6 @@
 #include "Renderer/O5MLightCulling.h"
 #include "RHI/O5MPipeline.h"
 
-// Tile-based punctual/area-light culling: a depth-bounds pass, a tile-culling
-// pass and the fullscreen shading pass. Grid constants match
-// shaders/culling/tile_common.glsl.
 class O5MTileLightCulling final : public O5MLightCullingAlgorithm {
 public:
     explicit O5MTileLightCulling(O5MLightCullingInit init);
@@ -22,8 +20,19 @@ public:
 
     void updateInputs(const O5MLightCullingInputViews& inputs) override;
 
-    void addPasses(O5MRendergraph& graph,
-                   const O5MLightCullingFrame& frame) override;
+    // tile-depth + tile-cull: builds the four list buffers.
+    void addCullingPasses(O5MRendergraph& graph,
+                          const O5MLightCullingFrame& frame) override;
+    // lighting-points: hdrColor + the culled lights -> hdrFinal. Needs the
+    // sceneColor / normal / hdrInput views of updateInputs().
+    void addLightingPass(O5MRendergraph& graph,
+                         const O5MLightCullingFrame& frame) override;
+
+    // Bindings 4..7, the same numbers as in lighting-points' set 1, so a
+    // forward shader can declare the four blocks once for both passes.
+    [[nodiscard]] std::vector<BindingDesc> lightListBindings() const override;
+    void writeLightListSet(DescriptorSet set) override;
+    void declareLightListReads(O5MPassBuilder& builder) const override;
 
 private:
     struct StorageBuffer {
@@ -37,10 +46,24 @@ private:
         vk::raii::ImageView view = nullptr;
     };
 
+    // The four list buffers + the depth bounds, as this frame's imports.
+    struct TileResources {
+        ResourceInfo depthBounds;
+        ResourceInfo lightCount;
+        ResourceInfo lightList;
+        ResourceInfo areaLightCount;
+        ResourceInfo areaLightList;
+    };
+
     StorageBuffer createStorageBuffer(vk::DeviceSize size);
     Texture loadLtcLut(const std::string& path);
     void createPipelines(vk::DescriptorSetLayout globalSetLayout,
                          vk::Format hdrFormat);
+    // The five buffers as ResourceInfos. Names are stable (interned process
+    // wide), so every caller resolves to the same handles: whichever runs
+    // second finds the physical resources already in the graph.
+    [[nodiscard]] TileResources tileResources(void) const;
+    TileResources importTileResources(O5MRendergraph& graph) const;
 
     O5MDevice& m_device;
     O5MDescriptorAllocator& m_descriptors;
@@ -61,6 +84,10 @@ private:
     std::unique_ptr<O5MPipeline> m_pointLightsPipeline;
     std::unique_ptr<O5MPipeline> m_tileDepthPipeline;
     std::unique_ptr<O5MPipeline> m_tileCullPipeline;
+
+    // Set by updateInputs(): whether the three G-buffer / HDR views were
+    // given, i.e. whether lighting-points can be declared.
+    bool m_hasLightingInputs = false;
 
     vk::Extent2D m_extent{};
     vk::Extent2D m_tileCount{};

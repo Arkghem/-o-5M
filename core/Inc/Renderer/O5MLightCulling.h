@@ -4,6 +4,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <glm/glm.hpp>
 #include <vulkan/vulkan.hpp>
@@ -13,9 +14,6 @@
 #include "RHI/O5MDevice.h"
 #include "Renderer/O5MLightTypes.h"
 
-// Initialization data for a light culling algorithm. The algorithm owns its
-// culling resources, descriptor sets and pipelines; the device, allocator and
-// global set layout must outlive it.
 struct O5MLightCullingInit {
     O5MDevice& device;
     O5MDescriptorAllocator& descriptors;
@@ -26,20 +24,18 @@ struct O5MLightCullingInit {
     std::string assetRoot;                   // absolute asset root (LTC LUTs)
 };
 
-// Raw handles behind the input resources. Only changes when an input image is
-// recreated (initial setup and resize). Callers must ensure the device is idle
-// when calling updateInputs(): descriptor sets are rewritten in place.
 struct O5MLightCullingInputViews {
     vk::Extent2D extent;
+    // Needed by the deferred lighting pass only (addLightingPass); a
+    // culling-only pipeline (Forward+) leaves them null.
     vk::ImageView sceneColor; // G-buffer albedo
     vk::ImageView normal;     // G-buffer normal
+    // Needed by every strategy: tile-depth reads it.
     vk::ImageView depth;      // sampled depth
+    // Deferred lighting pass only, see above.
     vk::ImageView hdrInput;   // lighting-global output
 };
 
-// Per-frame input to prepare() and addPasses(). The ResourceInfo fields are
-// graph declarations for the same resources as InputViews (plus camera, lights,
-// pointLightsBuffer, areaLightsBuffer and the final hdrOutput target).
 struct O5MLightCullingFrame {
     uint32_t frameSlot = 0;
     vk::DescriptorSet globalSet = nullptr;
@@ -57,33 +53,64 @@ struct O5MLightCullingFrame {
     O5MRendergraphNS::ResourceInfo hdrOutput;
 };
 
-// Strategy interface for light culling (punctual + rectangular area lights).
-// A backend owns both the culling passes and the light shading pass(es) that
-// turn hdrInput into hdrOutput, so its producer/consumer data layout stays
-// internal. The app only supplies frame inputs, the graph, and the output
-// target.
+// A light culling strategy is two halves that the render graph keeps in one
+// dependency chain:
+//   1. culling passes   -- read depth, build the per-tile light lists.
+//   2. lighting pass    -- the deferred fullscreen pass that reads the lists
+//                          and adds the culled lights on top of hdrInput.
+// A deferred pipeline wants both (addPasses). Forward+ wants only the first
+// half and binds the lists into its own geometry pass (lightListBindings /
+// writeLightListSet), which is the point of the split.
 class O5MLightCullingAlgorithm {
 public:
     virtual ~O5MLightCullingAlgorithm() = default;
 
     virtual std::string_view name() const noexcept = 0;
 
-    // Rebuild extent-dependent resources and rewrite long-lived descriptor
-    // sets. Called once at startup and on every resize/input-view change while
-    // the queue is idle.
+    // Rewrites long-lived descriptor sets in place: only with the queue idle
+    // (after a swapchain rebuild).
     virtual void updateInputs(const O5MLightCullingInputViews& inputs) = 0;
 
-    // CPU-side per-frame work (culling / uploads) before graph construction.
-    // Must respect the frame-slot rule for any CPU-written GPU resource.
     virtual void prepare(const O5MLightCullingFrame& frame) {
         (void)frame;
     }
 
-    // Register this algorithm's culling and point-light shading passes. Must
-    // not allocate Vulkan objects, compile shaders or rewrite descriptors.
-    // Must ensure hdrOutput is written even when there are zero lights.
-    virtual void addPasses(O5MRendergraph& graph,
-                           const O5MLightCullingFrame& frame) = 0;
+    // Half 1: the culling passes, e.g. tile-depth -> tile-cull. Must be
+    // declared before whichever pass consumes the lists.
+    virtual void addCullingPasses(O5MRendergraph& graph,
+                                  const O5MLightCullingFrame& frame) = 0;
+
+    // Half 2: the deferred lighting pass (reads hdrInput, writes hdrOutput).
+    // Optional: a strategy without one is culling-only.
+    virtual void addLightingPass(O5MRendergraph& graph,
+                                 const O5MLightCullingFrame& frame) {
+        (void)graph;
+        (void)frame;
+    }
+
+    // Both halves, in order: what a deferred pipeline declares.
+    void addPasses(O5MRendergraph& graph, const O5MLightCullingFrame& frame) {
+        addCullingPasses(graph, frame);
+        addLightingPass(graph, frame);
+    }
+
+    // The tile lists as a forward shading pass binds them: the bindings of a
+    // descriptor set layout that, merged with the pass's own inputs, becomes
+    // one set of that pass; writeLightListSet() then fills the list bindings
+    // of a set allocated from such a layout. Call writeLightListSet() after
+    // every updateInputs() (the list buffers are recreated on resize).
+    // Empty for a strategy without lists.
+    [[nodiscard]] virtual std::vector<BindingDesc> lightListBindings() const {
+        return {};
+    }
+    virtual void writeLightListSet(DescriptorSet set) { (void)set; }
+
+    // The declaration that goes with that binding: call it in the setup
+    // lambda of the pass that reads the lists, after addCullingPasses().
+    // Without it the graph sees no reader of the lists, culls the culling
+    // passes as dead, and the pass samples stale buffers (declare and bind
+    // must come from the same source).
+    virtual void declareLightListReads(O5MPassBuilder& builder) const { (void)builder; }
 };
 
 #endif // O5M_LIGHT_CULLING_H

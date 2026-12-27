@@ -179,8 +179,16 @@ void O5MTileLightCulling::updateInputs(const O5MLightCullingInputViews& inputs) 
     if (inputs.extent.width == 0 || inputs.extent.height == 0) {
         throw std::invalid_argument("O5MTileLightCulling: zero extent");
     }
-    if (!inputs.sceneColor || !inputs.normal || !inputs.depth || !inputs.hdrInput) {
-        throw std::invalid_argument("O5MTileLightCulling: null input view");
+    if (!inputs.depth) {
+        throw std::invalid_argument("O5MTileLightCulling: null depth view");
+    }
+    // The three views lighting-points samples are optional: a culling-only
+    // pipeline (Forward+) has no G-buffer. All or none.
+    m_hasLightingInputs =
+        inputs.sceneColor && inputs.normal && inputs.hdrInput;
+    if ((inputs.sceneColor || inputs.normal || inputs.hdrInput) && !m_hasLightingInputs) {
+        throw std::invalid_argument(
+            "O5MTileLightCulling: sceneColor / normal / hdrInput come together");
     }
 
     if (m_tileTotal == 0 || inputs.extent != m_extent) {
@@ -209,11 +217,13 @@ void O5MTileLightCulling::updateInputs(const O5MLightCullingInputViews& inputs) 
     const vk::DeviceSize kCountBytes =
         vk::DeviceSize(m_tileTotal) * sizeof(uint32_t);
 
-    // lighting-points, set 1
-    m_descriptors.writeImage(m_pointLightsInputsSet, 0, kImage, inputs.sceneColor, m_sampler);
-    m_descriptors.writeImage(m_pointLightsInputsSet, 1, kImage, inputs.normal, m_sampler);
-    m_descriptors.writeImage(m_pointLightsInputsSet, 2, kImage, inputs.depth, m_sampler);
-    m_descriptors.writeImage(m_pointLightsInputsSet, 3, kImage, inputs.hdrInput, m_sampler);
+    // lighting-points, set 1. b0..b2 exist only when there is a G-buffer.
+    if (m_hasLightingInputs) {
+        m_descriptors.writeImage(m_pointLightsInputsSet, 0, kImage, inputs.sceneColor, m_sampler);
+        m_descriptors.writeImage(m_pointLightsInputsSet, 1, kImage, inputs.normal, m_sampler);
+        m_descriptors.writeImage(m_pointLightsInputsSet, 2, kImage, inputs.depth, m_sampler);
+        m_descriptors.writeImage(m_pointLightsInputsSet, 3, kImage, inputs.hdrInput, m_sampler);
+    }
     m_descriptors.writeBuffer(m_pointLightsInputsSet, 4, kStorage,
         { *m_tileLightCount.buffer, 0, kCountBytes });
     m_descriptors.writeBuffer(m_pointLightsInputsSet, 5, kStorage,
@@ -246,11 +256,10 @@ void O5MTileLightCulling::updateInputs(const O5MLightCullingInputViews& inputs) 
         { *m_tileAreaLightList.buffer, 0, vk::WholeSize });
 }
 
-void O5MTileLightCulling::addPasses(O5MRendergraph& graph,
-                                    const O5MLightCullingFrame& frame) {
+O5MTileLightCulling::TileResources O5MTileLightCulling::tileResources(void) const {
     if (m_tileTotal == 0) {
         throw std::runtime_error(
-            "O5MTileLightCulling: updateInputs must be called before addPasses");
+            "O5MTileLightCulling: updateInputs must be called first");
     }
 
     const vk::DeviceSize boundsBytes =
@@ -267,46 +276,76 @@ void O5MTileLightCulling::addPasses(O5MRendergraph& graph,
     std::string boundsName = "tileDepthBounds";
     ResourceInfo tileDepthBoundsInfo(
         boundsName, boundsBytes, ResourceSource::Imported);
-    graph.importBuffer(boundsName, *m_tileDepthBounds.buffer, boundsBytes,
-                       vk::BufferUsageFlagBits::eStorageBuffer);
-
     std::string countName = "tileLightCount";
     ResourceInfo tileLightCountInfo(
         countName, countBytes, ResourceSource::Imported);
-    graph.importBuffer(countName, *m_tileLightCount.buffer, countBytes,
-                       vk::BufferUsageFlagBits::eStorageBuffer);
-
     std::string listName = "tileLightList";
     ResourceInfo tileLightListInfo(
         listName, listBytes, ResourceSource::Imported);
-    graph.importBuffer(listName, *m_tileLightList.buffer, listBytes,
-                       vk::BufferUsageFlagBits::eStorageBuffer);
-
     std::string areaCountName = "tileAreaLightCount";
     ResourceInfo tileAreaLightCountInfo(
         areaCountName, areaCountBytes, ResourceSource::Imported);
-    graph.importBuffer(areaCountName, *m_tileAreaLightCount.buffer,
-                       areaCountBytes, vk::BufferUsageFlagBits::eStorageBuffer);
-
     std::string areaListName = "tileAreaLightList";
     ResourceInfo tileAreaLightListInfo(
         areaListName, areaListBytes, ResourceSource::Imported);
+
+    return TileResources{
+        tileDepthBoundsInfo, tileLightCountInfo, tileLightListInfo,
+        tileAreaLightCountInfo, tileAreaLightListInfo};
+}
+
+O5MTileLightCulling::TileResources O5MTileLightCulling::importTileResources(
+    O5MRendergraph& graph) const {
+    // PassBuilder takes ResourceInfo by non-const reference, and so does
+    // importBuffer's name; the copies below are what the passes declare.
+    TileResources tiles = tileResources();
+
+    const vk::BufferUsageFlags kStorage = vk::BufferUsageFlagBits::eStorageBuffer;
+    std::string boundsName = "tileDepthBounds";
+    graph.importBuffer(boundsName, *m_tileDepthBounds.buffer,
+                       std::get<BufferInfo>(tiles.depthBounds.info).size, kStorage);
+    std::string countName = "tileLightCount";
+    graph.importBuffer(countName, *m_tileLightCount.buffer,
+                       std::get<BufferInfo>(tiles.lightCount.info).size, kStorage);
+    std::string listName = "tileLightList";
+    graph.importBuffer(listName, *m_tileLightList.buffer,
+                       std::get<BufferInfo>(tiles.lightList.info).size, kStorage);
+    std::string areaCountName = "tileAreaLightCount";
+    graph.importBuffer(areaCountName, *m_tileAreaLightCount.buffer,
+                       std::get<BufferInfo>(tiles.areaLightCount.info).size, kStorage);
+    std::string areaListName = "tileAreaLightList";
     graph.importBuffer(areaListName, *m_tileAreaLightList.buffer,
-                       areaListBytes, vk::BufferUsageFlagBits::eStorageBuffer);
+                       std::get<BufferInfo>(tiles.areaLightList.info).size, kStorage);
+    return tiles;
+}
+
+void O5MTileLightCulling::declareLightListReads(O5MPassBuilder& builder) const {
+    // Same names, hence same handles, as addCullingPasses() imported.
+    TileResources tiles = tileResources();
+    builder.read(tiles.lightCount, BufRead::Storage);
+    builder.read(tiles.lightList, BufRead::Storage);
+    builder.read(tiles.areaLightCount, BufRead::Storage);
+    builder.read(tiles.areaLightList, BufRead::Storage);
+}
+
+void O5MTileLightCulling::addCullingPasses(O5MRendergraph& graph,
+                                           const O5MLightCullingFrame& frame) {
+    // PassBuilder takes ResourceInfo by non-const reference.
+    TileResources tiles = importTileResources(graph);
+    ResourceInfo& tileDepthBoundsInfo = tiles.depthBounds;
+    ResourceInfo& tileLightCountInfo = tiles.lightCount;
+    ResourceInfo& tileLightListInfo = tiles.lightList;
+    ResourceInfo& tileAreaLightCountInfo = tiles.areaLightCount;
+    ResourceInfo& tileAreaLightListInfo = tiles.areaLightList;
 
     ResourceInfo cameraInfo = frame.camera;
     ResourceInfo lightsInfo = frame.lights;
     ResourceInfo pointLightsInfo = frame.pointLightsBuffer;
     ResourceInfo areaLightsInfo = frame.areaLightsBuffer;
-    ResourceInfo sceneColorInfo = frame.sceneColor;
-    ResourceInfo normalInfo = frame.normal;
     ResourceInfo depthInfo = frame.depth;
-    ResourceInfo hdrInputInfo = frame.hdrInput;
-    ResourceInfo hdrOutputInfo = frame.hdrOutput;
 
     const vk::DescriptorSet set0 = frame.globalSet;
     const vk::Extent2D tileCount = m_tileCount;
-    const vk::Extent2D extent = m_extent;
 
     // 1. tile-depth (compute): one 16x16 thread group per screen tile,
     //    reduces the tile's depth to a (min, max) pair.
@@ -355,9 +394,38 @@ void O5MTileLightCulling::addPasses(O5MRendergraph& graph,
             // local_size is 64 (tile_light_cull.glsl): one group per tile.
             cmd.dispatch(tileCount.width, tileCount.height, 1);
         });
+}
 
-    // 3. lighting-points: the culled punctual and LTC area lights, added on
-    //    top of the global lighting result. Reads hdrInput and writes hdrOutput.
+void O5MTileLightCulling::addLightingPass(O5MRendergraph& graph,
+                                          const O5MLightCullingFrame& frame) {
+    if (!m_hasLightingInputs) {
+        throw std::runtime_error(
+            "O5MTileLightCulling: lighting-points needs the sceneColor / normal / "
+            "hdrInput views in updateInputs()");
+    }
+    // Already imported by addCullingPasses() in this graph: same names, same
+    // handles, so these declarations line up with the passes above.
+    // PassBuilder takes ResourceInfo by non-const reference.
+    TileResources tiles = importTileResources(graph);
+    ResourceInfo& tileLightCountInfo = tiles.lightCount;
+    ResourceInfo& tileLightListInfo = tiles.lightList;
+    ResourceInfo& tileAreaLightCountInfo = tiles.areaLightCount;
+    ResourceInfo& tileAreaLightListInfo = tiles.areaLightList;
+
+    ResourceInfo sceneColorInfo = frame.sceneColor;
+    ResourceInfo normalInfo = frame.normal;
+    ResourceInfo depthInfo = frame.depth;
+    ResourceInfo hdrInputInfo = frame.hdrInput;
+    ResourceInfo hdrOutputInfo = frame.hdrOutput;
+    ResourceInfo cameraInfo = frame.camera;
+    ResourceInfo pointLightsInfo = frame.pointLightsBuffer;
+    ResourceInfo areaLightsInfo = frame.areaLightsBuffer;
+
+    const vk::DescriptorSet set0 = frame.globalSet;
+    const vk::Extent2D extent = m_extent;
+
+    // lighting-points: the culled punctual and LTC area lights, added on
+    // top of the global lighting result. Reads hdrInput and writes hdrOutput.
     graph.addGraphicPass("lighting-points",
         [sceneColorInfo, normalInfo, depthInfo, hdrInputInfo, cameraInfo,
          pointLightsInfo, areaLightsInfo, tileLightCountInfo, tileLightListInfo,
@@ -393,4 +461,30 @@ void O5MTileLightCulling::addPasses(O5MRendergraph& graph,
             cmd.draw(3, 1, 0, 0); // fullscreen triangle
             O5MPipeline::end(cmd);
         });
+}
+
+std::vector<BindingDesc> O5MTileLightCulling::lightListBindings() const {
+    const vk::DescriptorType kStorage = vk::DescriptorType::eStorageBuffer;
+    const vk::ShaderStageFlags kStage = vk::ShaderStageFlagBits::eFragment;
+    // Same numbers as lighting-points' set 1 (b4..b7).
+    return {
+        {4, kStorage, kStage},
+        {5, kStorage, kStage},
+        {6, kStorage, kStage},
+        {7, kStorage, kStage},
+    };
+}
+
+void O5MTileLightCulling::writeLightListSet(DescriptorSet set) {
+    if (m_tileTotal == 0) {
+        throw std::runtime_error(
+            "O5MTileLightCulling: updateInputs must be called before writeLightListSet");
+    }
+    const vk::DescriptorType kStorage = vk::DescriptorType::eStorageBuffer;
+    const vk::DeviceSize countBytes =
+        vk::DeviceSize(m_tileTotal) * sizeof(uint32_t);
+    m_descriptors.writeBuffer(set, 4, kStorage, { *m_tileLightCount.buffer, 0, countBytes });
+    m_descriptors.writeBuffer(set, 5, kStorage, { *m_tileLightList.buffer, 0, vk::WholeSize });
+    m_descriptors.writeBuffer(set, 6, kStorage, { *m_tileAreaLightCount.buffer, 0, countBytes });
+    m_descriptors.writeBuffer(set, 7, kStorage, { *m_tileAreaLightList.buffer, 0, vk::WholeSize });
 }

@@ -76,6 +76,10 @@ public:
     }
 
     //external resource import. not clear if it will goes into m_physicalResources
+    //currentStages: the stage scope of the last external access to the image
+    //(see ImageInfo::initalStages). Leave at the default unless something
+    //outside this application's submissions touches the image -- a swapchain
+    //image passes the acquire wait stage (O5MFrameRing::kAcquireWaitStage).
     ResourceHandle importTexture(
         std::string debugName,
         vk::Image image,
@@ -83,7 +87,8 @@ public:
         vk::Format format,
         vk::Extent2D extent,
         vk::ImageUsageFlags actualUsage,
-        vk::ImageLayout currentLayout
+        vk::ImageLayout currentLayout,
+        vk::PipelineStageFlags currentStages = vk::PipelineStageFlagBits::eTopOfPipe
     );
 
     ResourceHandle importBuffer(
@@ -101,6 +106,19 @@ public:
 
     //debug only: print out the compile result
     void dump(void) const;
+
+    // Layout an image resource ends the frame in. compile() simulates the
+    // frame twice and leaves the steady-state result in m_stateRecords, so a
+    // persistent image that is imported into the next frame must be imported
+    // with exactly this layout -- otherwise its first barrier starts from a
+    // lie (validation: oldLayout != current layout). Throws on an unknown handle.
+    vk::ImageLayout finalLayout(ResourceHandle handle) const {
+        const auto it = m_stateRecords.find(handle);
+        if (it == m_stateRecords.end())
+            throw std::runtime_error("finalLayout: resource handle " +
+                                     std::to_string(handle) + " is not in the graph");
+        return it->second[0].layout;
+    }
 };
 
 #endif //__O5MRENDERGRAPH__H
