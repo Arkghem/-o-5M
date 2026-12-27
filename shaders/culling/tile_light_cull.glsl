@@ -3,7 +3,7 @@
 layout(local_size_x = 64) in;
 
 #include "common/camera.glsl"      // set 0 b0: proj, for the tile frustum
-#include "common/light.glsl"       // set 0 b1 lights.pointCount, b6 pointLights
+#include "common/light.glsl"       // set 0 b1 counts, b6 pointLights, b7 areaLights
 #include "culling/tile_common.glsl"
 
 // set 1, private to this pass.
@@ -11,8 +11,11 @@ layout(set = 1, binding = 0, std430) readonly buffer TileDepthBounds { vec2 boun
 layout(set = 1, binding = 1, std430) buffer TileLightCount { uint counts[]; } tileLightCount;
 layout(set = 1, binding = 2, std430) buffer TileLightList  { uint indices[]; } tileLightList;
 layout(set = 1, binding = 3) uniform sampler2D uDepth; // screen size only
+layout(set = 1, binding = 4, std430) buffer TileAreaLightCount { uint counts[]; } tileAreaLightCount;
+layout(set = 1, binding = 5, std430) buffer TileAreaLightList  { uint indices[]; } tileAreaLightList;
 
-shared uint sLightCount;
+shared uint sPointLightCount;
+shared uint sAreaLightCount;
 
 vec4 projRow(int index) {
     return vec4(camera.proj[0][index], camera.proj[1][index],
@@ -21,10 +24,12 @@ vec4 projRow(int index) {
 
 void main() {
     uint tile  = tileIndexOf(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
-    uint count = uint(max(lights.pointCount, 0));
+    uint pointCount = uint(max(lights.pointCount, 0));
+    uint areaCount = uint(max(lights.areaCount, 0));
 
     if (gl_LocalInvocationIndex == 0u) {
-        sLightCount = 0u;
+        sPointLightCount = 0u;
+        sAreaLightCount = 0u;
     }
 
     vec2 bounds = tileDepthBounds.bounds[tile];
@@ -58,7 +63,7 @@ void main() {
 
     barrier();
 
-    for (uint i = gl_LocalInvocationIndex; i < count; i += gl_WorkGroupSize.x) {
+    for (uint i = gl_LocalInvocationIndex; i < pointCount; i += gl_WorkGroupSize.x) {
         PointLight light = pointLights.p[i];
         vec3 center = light.position_radius.xyz;
         float radius = light.cull_params.x;
@@ -72,9 +77,36 @@ void main() {
         }
 
         if (intersects) {
-            uint slot = atomicAdd(sLightCount, 1u);
+            uint slot = atomicAdd(sPointLightCount, 1u);
             if (slot < kMaxLightsPerTile) {
                 tileLightList.indices[tileListBase(tile) + slot] = i;
+            }
+        }
+    }
+
+    for (uint i = gl_LocalInvocationIndex; i < areaCount; i += gl_WorkGroupSize.x) {
+        AreaLight light = areaLights.p[i];
+        vec3 center = light.position_radius.xyz;
+        // A conservative sphere around the rectangle; the shader falls back to
+        // the half-extent sum if the host left radius unset.
+        float radius = light.position_radius.w;
+        if (radius <= 0.0) {
+            radius = length(light.half_extent_x.xyz) +
+                     length(light.half_extent_y.xyz);
+        }
+
+        bool intersects = true;
+        for (int p = 0; p < 6; ++p) {
+            if (dot(planes[p].xyz, center) + planes[p].w < -radius) {
+                intersects = false;
+                break;
+            }
+        }
+
+        if (intersects) {
+            uint slot = atomicAdd(sAreaLightCount, 1u);
+            if (slot < kMaxLightsPerTile) {
+                tileAreaLightList.indices[tileListBase(tile) + slot] = i;
             }
         }
     }
@@ -82,6 +114,7 @@ void main() {
     barrier();
 
     if (gl_LocalInvocationIndex == 0u) {
-        tileLightCount.counts[tile] = min(sLightCount, kMaxLightsPerTile);
+        tileLightCount.counts[tile] = min(sPointLightCount, kMaxLightsPerTile);
+        tileAreaLightCount.counts[tile] = min(sAreaLightCount, kMaxLightsPerTile);
     }
 }

@@ -23,6 +23,7 @@ struct O5MLightCullingInit {
     vk::Format hdrFormat;                    // format of hdrInput / hdrOutput
     uint32_t frameInFlight;                  // for per-frame CPU-written data
     std::string shaderRoot;                  // absolute root for #include lookup
+    std::string assetRoot;                   // absolute asset root (LTC LUTs)
 };
 
 // Raw handles behind the input resources. Only changes when an input image is
@@ -38,15 +39,17 @@ struct O5MLightCullingInputViews {
 
 // Per-frame input to prepare() and addPasses(). The ResourceInfo fields are
 // graph declarations for the same resources as InputViews (plus camera, lights,
-// pointLightsBuffer and the final hdrOutput target).
+// pointLightsBuffer, areaLightsBuffer and the final hdrOutput target).
 struct O5MLightCullingFrame {
     uint32_t frameSlot = 0;
     vk::DescriptorSet globalSet = nullptr;
     glm::mat4 viewProj{1.0f};
     std::span<const O5MPointLight> pointLights;
+    std::span<const O5MAreaLight> areaLights;
     O5MRendergraphNS::ResourceInfo camera;
     O5MRendergraphNS::ResourceInfo lights;
     O5MRendergraphNS::ResourceInfo pointLightsBuffer;
+    O5MRendergraphNS::ResourceInfo areaLightsBuffer;
     O5MRendergraphNS::ResourceInfo sceneColor;
     O5MRendergraphNS::ResourceInfo normal;
     O5MRendergraphNS::ResourceInfo depth;
@@ -54,10 +57,11 @@ struct O5MLightCullingFrame {
     O5MRendergraphNS::ResourceInfo hdrOutput;
 };
 
-// Strategy interface for punctual-light culling. A backend owns both the
-// culling passes and the point-light shading pass(es) that turn hdrInput into
-// hdrOutput, so its producer/consumer data layout stays internal. The app only
-// supplies frame inputs, the graph, and the output target.
+// Strategy interface for light culling (punctual + rectangular area lights).
+// A backend owns both the culling passes and the light shading pass(es) that
+// turn hdrInput into hdrOutput, so its producer/consumer data layout stays
+// internal. The app only supplies frame inputs, the graph, and the output
+// target.
 class O5MLightCullingAlgorithm {
 public:
     virtual ~O5MLightCullingAlgorithm() = default;

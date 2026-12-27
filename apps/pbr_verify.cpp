@@ -62,8 +62,10 @@ struct CameraUBO {
     glm::vec4 params;
 };
 
-// Capacity of the punctual light storage buffers.
+// Capacity of the light storage buffers.
 constexpr uint32_t kMaxPointLights = 256;
+// Capacity of the rectangular area-light storage buffers.
+constexpr uint32_t kMaxAreaLights = 64;
 
 struct Attachment {
     vk::raii::Image image = nullptr;
@@ -173,10 +175,41 @@ std::vector<O5MPointLight> makeTestPointLights() {
     return lights;
 }
 
+// Placeholder rectangular area lights: one ceiling emitter, one side emitter
+// and one double-sided fill. The emitter faces cross(axisX, axisY).
+std::vector<O5MAreaLight> makeTestAreaLights() {
+    std::vector<O5MAreaLight> lights;
+    // Ceiling panel: +X x +Z = -Y, so it emits downwards.
+    lights.push_back(makeRectAreaLight(
+        glm::vec3(0.0f, 4.0f, -1.0f),
+        glm::vec3(1.0f, 0.0f, 0.0f),
+        glm::vec3(0.0f, 0.0f, 1.0f),
+        3.0f, 2.0f,
+        glm::vec3(1.0f, 0.85f, 0.65f), 8.0f));
+    // Left wall panel: +Y x +Z = +X, so it emits towards +X.
+    lights.push_back(makeRectAreaLight(
+        glm::vec3(-4.5f, 2.0f, -2.0f),
+        glm::vec3(0.0f, 1.0f, 0.0f),
+        glm::vec3(0.0f, 0.0f, 1.0f),
+        2.0f, 3.0f,
+        glm::vec3(0.45f, 0.65f, 1.0f), 6.0f));
+    // Right wall panel, double-sided so it also lights the scene from behind.
+    lights.push_back(makeRectAreaLight(
+        glm::vec3(5.0f, 2.0f, -2.0f),
+        glm::vec3(0.0f, 1.0f, 0.0f),
+        glm::vec3(0.0f, 0.0f, 1.0f),
+        2.0f, 3.0f,
+        glm::vec3(1.0f, 0.45f, 0.55f), 5.0f, /*twoSided=*/true));
+    return lights;
+}
+
+template <typename T>
 void uploadLights(std::pair<vk::raii::Buffer, vk::raii::DeviceMemory>& buffer,
-                  const std::vector<O5MPointLight>& lights) {
+                  const std::vector<T>& lights) {
     void* mapped = buffer.second.mapMemory(0, vk::WholeSize);
-    std::memcpy(mapped, lights.data(), lights.size() * sizeof(O5MPointLight));
+    if (!lights.empty()) {
+        std::memcpy(mapped, lights.data(), lights.size() * sizeof(T));
+    }
     buffer.second.unmapMemory();
 }
 
@@ -311,8 +344,9 @@ int main(int argc, char** argv) {
 
     // The punctual lights. Static for now; see makeTestPointLights().
     const std::vector<O5MPointLight> pointLightsData = makeTestPointLights();
+    const std::vector<O5MAreaLight> areaLightsData = makeTestAreaLights();
 
-    // Static for now: one sun plus the punctual light count.
+    // Static for now: one sun plus the punctual/area light counts.
     auto lightsUbo = device.createBuffer(
         sizeof(O5MLightsHeader), vk::BufferUsageFlagBits::eUniformBuffer,
         vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -321,6 +355,7 @@ int main(int argc, char** argv) {
         lights.sun.direct = glm::vec4(-kSunDirection, 0.0f);
         lights.sun.colorIntensity = glm::vec4(kSunColor, kSunIntensity);
         lights.pointCount = static_cast<int32_t>(pointLightsData.size());
+        lights.areaCount = static_cast<int32_t>(areaLightsData.size());
         void* mapped = lightsUbo.second.mapMemory(0, vk::WholeSize);
         std::memcpy(mapped, &lights, sizeof(lights));
         lightsUbo.second.unmapMemory();
@@ -339,6 +374,17 @@ int main(int argc, char** argv) {
         uploadLights(pointLightsSsbo.back(), pointLightsData);
     }
 
+    // Same frame-snapshot rule as the point lights.
+    std::vector<std::pair<vk::raii::Buffer, vk::raii::DeviceMemory>> areaLightsSsbo;
+    areaLightsSsbo.reserve(kInFlight);
+    for (uint32_t i = 0; i < kInFlight; ++i) {
+        areaLightsSsbo.push_back(device.createBuffer(
+            vk::DeviceSize(kMaxAreaLights) * sizeof(O5MAreaLight),
+            vk::BufferUsageFlagBits::eStorageBuffer,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent));
+        uploadLights(areaLightsSsbo.back(), areaLightsData);
+    }
+
     const vk::Format colorFormat = vk::Format::eR16G16B16A16Sfloat; // HDR
     const vk::Format depthFormat = pickDepthFormat(physicalDevice);
     const vk::Format normalFormat = vk::Format::eR8G8B8A8Unorm;
@@ -348,8 +394,9 @@ int main(int argc, char** argv) {
     // set 0 is the global frame set, bound by every lighting and culling pass:
     // b0 camera, b1 lights, b2 the shadow comparison sampler (M3, not declared
     // yet), b3 irradiance cube, b4 prefiltered cube, b5 BRDF LUT, b6 punctual
-    // lights. The culling passes read b0, b1 and b6 from compute shaders too,
-    // hence eCompute on those three. The handle name predates the extras.
+    // lights, b7 rectangular area lights. The culling passes read b0, b1, b6
+    // and b7 from compute shaders too, hence eCompute on those bindings. The
+    // handle name predates the extras.
     const vk::ShaderStageFlags kGlobalStages =
         vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute;
     const DescriptorSetLayoutHandle cameraLayoutHandle = 
@@ -360,6 +407,7 @@ int main(int argc, char** argv) {
             {4, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
             {5, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
             {6, vk::DescriptorType::eStorageBuffer, kGlobalStages},
+            {7, vk::DescriptorType::eStorageBuffer, kGlobalStages},
         });
 
     // lighting-global, set 1: the G-buffer plus the sky cube for the background.
@@ -381,8 +429,8 @@ int main(int argc, char** argv) {
         descriptorAllocator.getLayout(cameraLayoutHandle); 
     std::vector<DescriptorSet> cameraSets = descriptorAllocator.allocate(cameraLayoutHandle, kInFlight);
 
-    // b0 / b1 / b6 hold per-slot buffers. b3 / b4 / b5 need the baked cubes and
-    // are written further down, after the bake.
+    // b0 / b1 / b6 / b7 hold per-slot buffers. b3 / b4 / b5 need the baked
+    // cubes and are written further down, after the bake.
     for (uint32_t i = 0; i < kInFlight; ++i) {
         descriptorAllocator.writeBuffer(
             cameraSets[i], 0, vk::DescriptorType::eUniformBuffer,
@@ -394,6 +442,10 @@ int main(int argc, char** argv) {
             cameraSets[i], 6, vk::DescriptorType::eStorageBuffer,
                 {*pointLightsSsbo[i].first, 0,
                  vk::DeviceSize(kMaxPointLights) * sizeof(O5MPointLight)});
+        descriptorAllocator.writeBuffer(
+            cameraSets[i], 7, vk::DescriptorType::eStorageBuffer,
+                {*areaLightsSsbo[i].first, 0,
+                 vk::DeviceSize(kMaxAreaLights) * sizeof(O5MAreaLight)});
     }
 
     // Single instances: nothing in them is per-slot. They are rewritten on
@@ -1064,6 +1116,7 @@ int main(int argc, char** argv) {
         .hdrFormat = colorFormat,
         .frameInFlight = kInFlight,
         .shaderRoot = O5M_SHADER_DIR,
+        .assetRoot = O5M_ASSET_DIR,
     });
     lightCulling->updateInputs(O5MLightCullingInputViews{
         .extent = swapchain.getExtent(),
@@ -1075,7 +1128,8 @@ int main(int argc, char** argv) {
 
     std::cout << "[ok] light culling: " << lightCulling->name()
               << ", " << pointLightsData.size() << " punctual lights (max "
-              << kMaxPointLights << ")\n";
+              << kMaxPointLights << "), " << areaLightsData.size()
+              << " area lights (max " << kMaxAreaLights << ")\n";
 
     bool runtimeGraphDumped = false;
 
@@ -1195,6 +1249,18 @@ int main(int argc, char** argv) {
             pointLightsName,
             *pointLightsSsbo[frame].first,
             pointLightsBytes,
+            vk::BufferUsageFlagBits::eStorageBuffer
+        );
+
+        std::string areaLightsName = "areaLights";
+        const vk::DeviceSize areaLightsBytes =
+            vk::DeviceSize(kMaxAreaLights) * sizeof(O5MAreaLight);
+        ResourceInfo areaLightsInfo(
+            areaLightsName, areaLightsBytes, ResourceSource::Imported);
+        graph->importBuffer(
+            areaLightsName,
+            *areaLightsSsbo[frame].first,
+            areaLightsBytes,
             vk::BufferUsageFlagBits::eStorageBuffer
         );
 
@@ -1336,7 +1402,7 @@ int main(int argc, char** argv) {
                 O5MPipeline::end(cmd);
             });
 
-        // 3. Light culling + point lighting. The strategy owns its culling
+        // 3. Light culling + point/area lighting. The strategy owns its culling
         //    passes and the lighting-points pass that reads hdrColor and writes
         //    hdrFinal (the graph is single-writer and has no blending).
         O5MLightCullingFrame lightFrame{
@@ -1344,9 +1410,11 @@ int main(int argc, char** argv) {
             .globalSet = cameraSets[frame].set,
             .viewProj = camera->getProjectionMatrix() * camera->getViewMatrix(),
             .pointLights = std::span<const O5MPointLight>(pointLightsData),
+            .areaLights = std::span<const O5MAreaLight>(areaLightsData),
             .camera = cameraInfo,
             .lights = lightsInfo,
             .pointLightsBuffer = pointLightsInfo,
+            .areaLightsBuffer = areaLightsInfo,
             .sceneColor = sceneColorInfo,
             .normal = normalInfo,
             .depth = depthInfo,
