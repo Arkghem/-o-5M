@@ -1,0 +1,27 @@
+#version 450
+
+// Placeholder compute effect for app.effects().addCompute(): one 8x8 thread
+// group per 8x8 pixels (the group size is given to addCompute). set 0 holds
+// exactly the bindings the app registered:
+//   b0 sampled "hdrFinal" (the renderer's output)
+//   b1 storage image "fx:luma" (allocated by the presentation, StorageWrite)
+// It writes the luminance of the frame. Replace with your own compute pass
+// (SSAO, bloom prefilter, ...): declare the outputs as StorageWrite bindings
+// on "fx:<name>" targets and bind them in a later effect or the tonemap chain.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSource;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D oLuma;
+
+void main() {
+    ivec2 size = imageSize(oLuma);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size)))
+        return;   // the last group may hang over the edge
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    // No implicit derivatives in a compute shader: pick the mip explicitly.
+    vec3 hdr = textureLod(uSource, uv, 0.0).rgb;
+    float luma = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+    imageStore(oLuma, pixel, vec4(vec3(luma), 1.0));
+}

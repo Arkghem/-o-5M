@@ -10,13 +10,21 @@ and to end up with a PBR pipeline whose every line is understood.
 > Vulkan RAII (`vulkan_raii.hpp`). It is developed and verified on macOS through MoltenVK.
 
 **Status:** Phase 0/1/2/3 are complete. Phase 3 — geometry pipeline, depth/stencil,
-descriptor allocator and ECS wiring — is done on the `Phase_Engine` branch.
-Today `o5m_viewer` opens a real-time window, drives an FPS camera from keyboard/mouse and
-renders GLB meshes through the render graph with two frames in flight. The Phase 3 path
-covers vertex/index buffers, depth/stencil, ECS-driven transforms, the frame-local
-`O5MDrawItem` snapshot, frustum culling and descriptor allocation. `--debug depth|normal`
-switches the MRT/depth visualization. The draw snapshot and culling live in the renderer
-layer, not in `Scene`.
+descriptor allocator and ECS wiring — is done on the `Phase_Engine` branch. That path
+covers vertex/index buffers, depth/stencil, ECS-driven transforms, frame-local
+`O5MDrawItem` snapshots, frustum culling and descriptor allocation. The draw snapshot
+and culling live in the renderer layer, not in `Scene`.
+
+Phase 5 — the application layer — is in progress on the same branch (M0–M5, the
+framework part, done): `O5MApplication` (bootstrap, frame loop, frames-in-flight ring,
+input), the render kit (set 0 globals, scene collector, material/model libraries, IBL
+baker, persistent targets with layout read-back, shader library), `O5MDeferredRenderer`
+and `O5MForwardPlusRenderer`, and `O5MPresentation` (fullscreen / compute effects
+registered from the app, debug views, tonemap). `o5m_playground` is the real-time
+program on top of it: GLB models, runtime materials, the light set, the IBL bake, both
+pipelines (`1` / `2`), a compute and a fullscreen effect, and the debug views (`Tab`),
+with synchronization validation genuinely on. What is left in Phase 5 is the shader
+side (G-buffer / lighting / forward / debug shaders; the ones in use are placeholders).
 
 ---
 
@@ -73,7 +81,7 @@ layer, not in `Scene`.
 - **Compute passes are first-class citizens** (`PassKind::Compute` has its own
   stage/access mapping, and a compute pass is added with `addComputePass`). No compute pass
   is exercised yet — the first real consumer arrives with the Phase 4 mipmap generation and
-  the Phase 5 research work — but the graph already models them rather than being retrofitted
+  the Phase 6 research work — but the graph already models them rather than being retrofitted
   later.
 - **Two-round simulation, two baked barrier plans.** History reads depend on state that a
   *previous frame* left behind and therefore does not exist at compile time. The frame
@@ -144,22 +152,28 @@ The dependency direction is enforced by hand and never reversed:
 
 ```text
 apps/
-  o5m_viewer     main program (window, frame loop, graph wiring)
-  rhi_verify     headless offscreen regression test  (permanent)
-  tex_verify     TextureResource acceptance range
-  mesh_verify    MeshResource acceptance range (hand-built GLB)
+  playground/   o5m_playground main program (Phase 5+): scene, materials, lights,
+                IBL bake, O5MDeferredRenderer / O5MForwardPlusRenderer, effects,
+                debug views
+  tests/        rhi_verify (headless offscreen regression test, permanent),
+                tex_verify, mesh_verify; o5m_viewer / pbr_verify (pre-framework
+                windowed programs, kept as migration reference)
 
 core/  (static library o5m_core, Inc/ and Src/ mirrored)
+  App           O5MApplication / O5MFrameRing / O5MInput   bootstrap, frame loop, input
   Platform      O5MWindow            GLFW window, input, surface, event pump
   Events        O5MEvent*            event bus, keyboard/mouse events
   Scene         O5MWorld / O5MEntity ECS, transform, FPS camera
-  Renderer      O5MDrawItem / O5MDrawList (per-frame draw snapshot), culling
+  Renderer      O5MDrawItem / O5MDrawList (per-frame draw snapshot), light culling,
+                                     persistent targets, frame globals, O5MSceneRenderer
+                                     (deferred, forward+), O5MPresentation (effects,
+                                     debug views, tonemap), scene collector, IBL baker
   RenderGraph   O5MRendergraph       declarations -> barriers/lifetime -> execution
   RHI           O5MDevice / Swapchain / Pipeline
                                      the only place Vulkan API calls live
   Resources     O5MResource*         glTF meshes, textures, runtime-compiled shaders
 
-      Platform -> Events -> Scene -> Renderer -> RenderGraph -> RHI   (never the other way)
+      App -> Platform -> Events -> Scene -> Renderer -> RenderGraph -> RHI   (never the other way)
 
 third_party/  vendored stb
 FetchContent  tinygltf v2.9.4
@@ -244,13 +258,17 @@ Consequences worth writing down, because the compiler will not enforce them:
 CMakeLists.txt          top-level build: deps, core, apps, tests
 core/
   CMakeLists.txt        o5m_core static library (GLOB_RECURSE over Src/)
-  Inc/ Src/             mirrored module tree: RHI, RenderGraph, Renderer,
+  Inc/ Src/             mirrored module tree: App, RHI, RenderGraph, Renderer,
                         Resources, Scene, Events, Platform
 apps/
-  o5m_viewer.cpp        Phase 2+ main program (window + real-time frame loop)
-  rhi_verify.cpp        headless full-chain verification, exit code 0 == pass
-  tex_verify.cpp        texture upload + sampling + sRGB round-trip probes
-  mesh_verify.cpp       GLB loading checks (uint16 indices, attributes, offsets)
+  playground/           Phase 5 main program, built on the application layer
+  tests/
+    CMakeLists.txt      O5M_BUILD_TEST_APPS (ON by default), binaries land in build/
+    rhi_verify.cpp      headless full-chain verification, exit code 0 == pass
+    tex_verify.cpp      texture upload + sampling + sRGB round-trip probes
+    mesh_verify.cpp     GLB loading checks (uint16 indices, attributes, offsets)
+    o5m_viewer.cpp      pre-framework forward program (migration reference, windowed)
+    pbr_verify.cpp      pre-framework deferred program (migration reference, windowed)
 test/
   resmgr_cycle_test.cpp resource manager create/acquire/release cycles
   rendergraph_tests.cpp cycles, dead-pass culling, lifecycle
@@ -260,7 +278,7 @@ shaders/
   fullscreen/           viewer vertex/fragment shaders
   geometry/             PBR-era geometry shaders (Phase 3 in progress)
 assets/                 models/ textures/ hdri/ drop-in dirs (empty placeholders in git)
-experiments/            Phase 5 research sandbox (single-frame algorithm skeleton)
+experiments/            Phase 6 research sandbox (single-frame algorithm skeleton)
 third_party/stb         vendored image decoding
 .cache/vulkan-tut/      local reference material, not part of the build
 ```
@@ -303,28 +321,71 @@ brew install glfw glm
 purpose: `core/` and `apps/` must agree on glm's depth convention or the two translation
 units diverge silently (ODR).
 
-Targets produced: `o5m_core`, `o5m_viewer`, `rhi_verify`, `tex_verify`, `mesh_verify`,
+Targets produced: `o5m_core`, `o5m_playground`, `rhi_verify`, `tex_verify`, `mesh_verify`,
+`o5m_viewer`, `pbr_verify` (the last five under `apps/tests/`, still written to `build/`),
 `resmgr_cycle_test`, `rendergraph_tests`, `ecs_tests`.
 
 ---
 
 ## Running
 
-### `o5m_viewer` — the real-time program
+### `o5m_playground` — the Phase 5 program (application layer)
 
 ```bash
-./build/o5m_viewer                      # ESC or window close to quit
-./build/o5m_viewer --frames 300         # unattended smoke run: exit after 300 frames
-./build/o5m_viewer --rebuild-every 60   # force a swapchain rebuild every 60 frames
-./build/o5m_viewer --frames 1 --model assets/models/DamagedHelmet.glb --dump-model
-                                        # import-only smoke: print meshes/materials/textures
+./build/o5m_playground                               # ESC or window close to quit
+./build/o5m_playground --frames 120                  # unattended smoke run: exit after 120 frames
+./build/o5m_playground --rebuild-every 30            # force a swapchain rebuild every 30 frames
+./build/o5m_playground --renderer 2                  # start on Forward+ (1 = deferred, the default)
+./build/o5m_playground --frames 120 --alternate-renderers 30   # switch renderers every 30 frames (keys 1/2 unattended)
+./build/o5m_playground --frames 40 --capture out.ppm # read a target back at frame 20 (no display needed)
+        # --capture-target: hdrFinal (default) / hdrColor / gAlbedo / gNormal / gMaterial / gEmissive
+        #                   of the renderer; "screen" = what goes to the backbuffer; "fx:luma" / "fx:grade" = effects
+./build/o5m_playground --frames 40 --capture s.ppm --capture-target screen --debug albedo   # a debug view
+./build/o5m_playground --frames 2 --dump-graph       # compiled graph of frame 0: pass order + barriers
+./build/o5m_playground --frames 2 --dump-graph-frame 1   # ... of a later frame: steady-state imports
 ```
 
 Controls: `W`/`A`/`S`/`D` to move, mouse to look around, scroll wheel to zoom, `ESC` to
-quit. Camera key levels only record state — movement is integrated once per frame in
-`O5MCameraComponent::update`.
+quit, `1` / `2` to switch between the deferred and the Forward+ renderer, `Tab` to
+cycle the debug views (depth / normal / albedo / material / emissive / lights per
+tile; Forward+ has depth and the tile heat map). Camera key levels only record
+state — movement is integrated once per frame in `O5MCameraComponent::update`.
+
+The program is a thin `main` over `O5MApplication`: it builds the scene through
+`models()` / `materials()` / `lights()`, runs the IBL bake, adds the two renderers and
+never touches the frame loop, the frames-in-flight ring, the graph or descriptor sets
+itself. The deferred renderer draws the frame's `O5MDrawItem` list into a four-channel
+G-buffer (`gAlbedo`, `gNormal`, `gMaterial`, `gEmissive` + depth), then runs
+`lighting-global` (sun + IBL + sky), the tile light-culling passes and tonemap. The
+Forward+ renderer runs a depth prepass, the same culling passes, a forward opaque pass
+whose shader reads the tile lists and a sky pass. `O5MPresentation` then runs the
+effects the app registered (a compute pass writing a luminance target, a fullscreen
+grade pass), and tonemap or the selected debug view into the backbuffer. The
+G-buffer / forward / sky / debug / effect shaders in use are placeholders under
+`shaders/playground/` (albedo, no lighting yet).
+Synchronization validation is genuinely enabled here — the older programs build their
+instance through `vk::StructureChain` and the assignment into the chain drops the
+`pNext` link, so their "sync validation" was never active (`docs/phase5-app-layer.md`
+§7). `--frames`, `--rebuild-every`, `--alternate-renderers`, `--debug`,
+`--cycle-debug`, `--capture` and `--dump-graph` give an unattended run the same
+coverage an interactive one has; in a `--frames` run the camera is detached from the
+mouse so read-backs stay comparable.
 
 Exit codes: `0` on a clean exit (window closed or `--frames` reached), `1` on an exception.
+
+### `o5m_viewer` / `pbr_verify` — pre-framework reference (`apps/tests/`)
+
+```bash
+./build/o5m_viewer --frames 300                      # exit after 300 frames (needs a display)
+./build/o5m_viewer --frames 1 --model assets/models/DamagedHelmet.glb --dump-model
+./build/pbr_verify                                   # no --frames: runs until the window closes
+```
+
+These predate the application layer and hand-write what it now provides (bootstrap,
+frames-in-flight, the layout ledger of persistent attachments, the IBL bake graph), so
+they stay as a side-by-side reference until Phase 5 wraps up. `o5m_viewer` currently
+fails at start: it loads `shaders/geometry/object.vert`, which does not compile yet.
+`pbr_verify` has no `--frames` flag.
 
 When the `VK_LAYER_KHRONOS_validation` layer is installed, the instance enables it together
 with synchronization validation, so every run doubles as a sync check; the resize path in
@@ -387,8 +448,9 @@ ctest --test-dir build --output-on-failure
 | **P1** Render graph rewrite | Declaration/physical split, handle-based resource declarations (debug names interned to handles once), compute as a first-class pass kind, `readHistory` ping-pong with two-round barrier baking, imports, dead-pass culling, cycle detection, usage/lifetime inference | ✅ done |
 | **P2** Window + real-time loop | GLFW window, surface, swapchain rebuild, event bus, `frames-in-flight = 2`, FPS camera, dynamic rendering with no per-frame `waitIdle` | ✅ done |
 | **P3** Geometry pipeline | Vertex input bound to `MeshResource`, depth buffer and `writeDepth`, stencil exercise, MRT, `O5MDescriptorAllocator`, ECS integration (transform/mesh/draw items, frustum culling) | ✅ done |
-| **P4** PBR | Materials and textures → Cook-Torrance → shadow mapping with PCF → IBL (including compute mipmap generation) → integration and debug views (albedo / normal / roughness / shadow) | ⏳ planned |
-| **P5** Research-ready layer | Shader hot reload, per-pass GPU timers, an experiments template, compute software ray tracing (macOS has no hardware RT) | ⏳ planned |
+| **P4** PBR | Materials and textures → Cook-Torrance → shadow mapping with PCF → IBL (including compute mipmap generation) → integration and debug views (albedo / normal / roughness / shadow) | 🔶 in progress (integration lands in P5) |
+| **P5** Application layer | `O5MApplication` shell (bootstrap, frame loop, frames-in-flight, input), renderer kit (persistent targets, frame globals, material table wiring, collect stage, IBL bake), `O5MDeferredRenderer` / `O5MForwardPlusRenderer`, custom shader passes, `playground` app | 🔶 in progress |
+| **P6** Research-ready layer | Shader hot reload, per-pass GPU timers, an experiments template, compute software ray tracing (macOS has no hardware RT) | ⏳ planned |
 
 Phase 4 builds on the Phase 3 geometry path: materials, shadows and IBL have a real
 depth-tested mesh to shade.
@@ -446,7 +508,7 @@ worth knowing when reading the code:
 - **Y flip and depth range.** Vulkan's clip space differs from OpenGL's: the Y flip is
   folded into the projection matrix in `O5MCameraComponent`, and the `[0, 1]` depth range
   comes from the global `GLM_FORCE_DEPTH_ZERO_TO_ONE` definition.
-- **No hardware ray tracing.** MoltenVK exposes no RT extensions, so Phase 5 ray tracing is
+- **No hardware ray tracing.** MoltenVK exposes no RT extensions, so Phase 6 ray tracing is
   planned as a compute shader with a BVH in a storage buffer — which exercises the compute
   and history paths far better than a vendor-specific extension would.
 - Linux builds are expected to work with the same CMake flow (GLFW + glm + Vulkan SDK);

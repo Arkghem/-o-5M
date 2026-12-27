@@ -68,47 +68,19 @@ endif()
 add_subdirectory(core)
 
 # ---------------------------------------------------------------------------
-# Viewer（Phase 2 起的主程序：窗口 + 实时帧循环）
+# Playground（Phase 5 起的主程序：基于应用层的示例 / 实验应用）
 # ---------------------------------------------------------------------------
-add_executable(o5m_viewer apps/o5m_viewer.cpp)
-target_link_libraries(o5m_viewer PRIVATE o5m_core)
-
-# Shader 源码在 shaders/ 下按 stage 分目录，运行时 shaderc 编译，无离线步骤。
-# 绝对路径编进去，这样 app 从任何工作目录启动都能找到它们；同时该路径会作为
-# shaderc 的 input_file_name，成为 includer 解析相对 #include 的依据。
-target_compile_definitions(o5m_viewer PRIVATE
+add_executable(o5m_playground apps/playground/main.cpp)
+target_link_libraries(o5m_playground PRIVATE o5m_core)
+target_compile_definitions(o5m_playground PRIVATE
     O5M_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
     O5M_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
 
 # ---------------------------------------------------------------------------
-# PBR Verification Executable（Phase 4 靶场：baking graph + runtime graph）
-# 窗口+实时循环，与 viewer 同款帧同步；两图的 pass 体先留空，逐步填。
+# apps/tests：验证程序（rhi_verify / tex_verify / mesh_verify，无窗口）
+# 与迁移参照（o5m_viewer / pbr_verify，带窗口）；默认构建、产物仍在 build/ 根
 # ---------------------------------------------------------------------------
-add_executable(pbr_verify apps/pbr_verify.cpp)
-target_link_libraries(pbr_verify PRIVATE o5m_core)
-target_compile_definitions(pbr_verify PRIVATE
-    O5M_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
-    O5M_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
-
-# ---------------------------------------------------------------------------
-# RHI Verification Executable（离屏回归测试，永久保留）
-# ---------------------------------------------------------------------------
-add_executable(rhi_verify apps/rhi_verify.cpp)
-
-# offscreen 验证程序：只依赖 o5m_core（Vulkan/glm 经 PUBLIC 传播），无窗口。
-target_link_libraries(rhi_verify PRIVATE o5m_core)
-
-# ---------------------------------------------------------------------------
-# Texture Verification Executable（Phase 0 验收：TextureResource 修复的靶场）
-# ---------------------------------------------------------------------------
-add_executable(tex_verify apps/tex_verify.cpp)
-target_link_libraries(tex_verify PRIVATE o5m_core)
-
-# ---------------------------------------------------------------------------
-# Mesh Verification Executable（Phase 0 练习 3 验收：手工 GLB，uint16 索引）
-# ---------------------------------------------------------------------------
-add_executable(mesh_verify apps/mesh_verify.cpp)
-target_link_libraries(mesh_verify PRIVATE o5m_core)
+add_subdirectory(apps/tests)
 
 # ---------------------------------------------------------------------------
 # Unit Tests（ctest）

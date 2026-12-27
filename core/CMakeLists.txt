@@ -1,4 +1,4 @@
-# core — O5M engine core（RHI / RenderGraph / Resources / Scene / Events / Platform / Renderer）
+# core — O5M engine core（App / RHI / RenderGraph / Resources / Scene / Events / Platform / Renderer）
 #
 # This target owns the `Inc/` public headers. Any consumer that links
 # `o5m_core`（apps/ 下的可执行目标）automatically gets
