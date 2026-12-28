@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 #include "Renderer/O5MIBLBaker.h"
@@ -21,7 +22,7 @@ O5MFrameGlobals::O5MFrameGlobals(O5MDevice& device, O5MDescriptorAllocator& desc
         {Camera, vk::DescriptorType::eUniformBuffer,
          kGlobalStages | vk::ShaderStageFlagBits::eVertex},
         {Lights, vk::DescriptorType::eUniformBuffer, kGlobalStages},
-        // ShadowSampler (b2) is reserved and not declared until the shadow pass.
+        {ShadowMap, vk::DescriptorType::eCombinedImageSampler, kFragment},
         {Irradiance, vk::DescriptorType::eCombinedImageSampler, kFragment},
         {Prefiltered, vk::DescriptorType::eCombinedImageSampler, kFragment},
         {BrdfLut, vk::DescriptorType::eCombinedImageSampler, kFragment},
@@ -30,6 +31,35 @@ O5MFrameGlobals::O5MFrameGlobals(O5MDevice& device, O5MDescriptorAllocator& desc
     });
 
     const std::vector<DescriptorSet> sets = m_descriptors.allocate(m_layout, framesInFlight);
+
+    // b2 default: a sampled 1x1 white image (shadow factor 1) until the app
+    // binds a real shadow map with bindShadowMap().
+    {
+        vk::SamplerCreateInfo samplerInfo;
+        samplerInfo.setMagFilter(vk::Filter::eLinear)
+            .setMinFilter(vk::Filter::eLinear)
+            .setMipmapMode(vk::SamplerMipmapMode::eNearest)
+            .setAddressModeU(vk::SamplerAddressMode::eClampToEdge)
+            .setAddressModeV(vk::SamplerAddressMode::eClampToEdge)
+            .setAddressModeW(vk::SamplerAddressMode::eClampToEdge);
+        m_shadowSampler = vk::raii::Sampler(m_device.getDevice(), samplerInfo);
+
+        auto [staging, stagingMemory] = m_device.createBuffer(
+            1, vk::BufferUsageFlagBits::eTransferSrc,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        const uint8_t white = 255;
+        void* mapped = stagingMemory.mapMemory(0, 1);
+        std::memcpy(mapped, &white, 1);
+        stagingMemory.unmapMemory();
+        const vk::Format dummyFormat = vk::Format::eR8Unorm;
+        std::tie(m_dummyShadowImage, m_dummyShadowMemory) = m_device.createImage2D(
+            dummyFormat, vk::Extent2D{1, 1}, 1, vk::ImageTiling::eOptimal,
+            vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+            vk::MemoryPropertyFlagBits::eDeviceLocal);
+        m_device.copyBufferToImage(staging, m_dummyShadowImage, dummyFormat, vk::Extent2D{1, 1});
+        m_dummyShadowView = m_device.createImageView2D(*m_dummyShadowImage, dummyFormat);
+    }
+
     m_slots.reserve(framesInFlight);
     for (uint32_t i = 0; i < framesInFlight; ++i) {
         Slot slot;
@@ -50,6 +80,8 @@ O5MFrameGlobals::O5MFrameGlobals(O5MDevice& device, O5MDescriptorAllocator& desc
                                   {*slot.points.buffer.first, 0, slot.points.capacity});
         m_descriptors.writeBuffer(slot.set, AreaLights, vk::DescriptorType::eStorageBuffer,
                                   {*slot.areas.buffer.first, 0, slot.areas.capacity});
+        m_descriptors.writeImage(slot.set, ShadowMap, vk::DescriptorType::eCombinedImageSampler,
+                                 *m_dummyShadowView, *m_shadowSampler);
         m_slots.push_back(std::move(slot));
     }
 }
@@ -102,6 +134,15 @@ void O5MFrameGlobals::upload(const uint32_t slot, const O5MCameraData& camera) {
 void O5MFrameGlobals::bindIBL(const O5MIblSet& ibl) {
     for (const Slot& slot : m_slots)
         ibl.writeFrameSet(m_descriptors, slot.set, Irradiance, Prefiltered, BrdfLut);
+}
+
+void O5MFrameGlobals::bindShadowMap(const vk::ImageView sampleView) {
+    if (sampleView == nullptr)
+        throw std::invalid_argument("O5MFrameGlobals::bindShadowMap: null view");
+    for (const Slot& slot : m_slots)
+        m_descriptors.writeImage(slot.set, ShadowMap,
+                                 vk::DescriptorType::eCombinedImageSampler, sampleView,
+                                 *m_shadowSampler);
 }
 
 O5MFrameGlobals::FrameResources O5MFrameGlobals::import(O5MRendergraph& graph,

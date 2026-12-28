@@ -77,6 +77,18 @@ target_compile_definitions(o5m_playground PRIVATE
     O5M_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
 
 # ---------------------------------------------------------------------------
+# Showcase（产品级渲染样例：CC0 资产、两套大场景、Deferred / Forward+ 对照）
+# ---------------------------------------------------------------------------
+add_executable(o5m_showcase
+    apps/showcase/main.cpp
+    apps/showcase/ShowcaseAssets.cpp
+    apps/showcase/ShowcaseScenes.cpp)
+target_link_libraries(o5m_showcase PRIVATE o5m_core)
+target_compile_definitions(o5m_showcase PRIVATE
+    O5M_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+    O5M_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
+
+# ---------------------------------------------------------------------------
 # apps/tests：验证程序（rhi_verify / tex_verify / mesh_verify，无窗口）
 # 与迁移参照（o5m_viewer / pbr_verify，带窗口）；默认构建、产物仍在 build/ 根
 # ---------------------------------------------------------------------------

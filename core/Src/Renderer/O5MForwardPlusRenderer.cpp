@@ -91,6 +91,10 @@ void O5MForwardPlusRenderer::createDescriptorSets(void) {
         O5MCheckBindingFree(opaqueBindings, list.binding);
         opaqueBindings.push_back(list);
     }
+    for (const BindingDesc& lut : m_culling->areaLutBindings()) {
+        O5MCheckBindingFree(opaqueBindings, lut.binding);
+        opaqueBindings.push_back(lut);
+    }
     m_opaqueLayout = descriptors.createLayout(O5MMakeLayoutDesc(opaqueBindings));
     m_opaqueSet = descriptors.allocate(m_opaqueLayout, 1)[0];
 
@@ -174,6 +178,7 @@ void O5MForwardPlusRenderer::writeOpaqueSet(void) {
     m_kit.descriptors.writeImage(m_opaqueSet, kDepthBinding, kImage,
                                  m_targets.at(kDepth).sampleView(), m_sampler);
     m_culling->writeLightListSet(m_opaqueSet);
+    m_culling->writeAreaLutSet(m_opaqueSet);
 }
 
 void O5MForwardPlusRenderer::writeSkySet(void) {
@@ -218,9 +223,19 @@ void O5MForwardPlusRenderer::buildGraph(O5MRendergraph& graph, O5MRenderFrame& f
     ResourceInfo pointLights = frame.globals.pointLights;
     ResourceInfo areaLights = frame.globals.areaLights;
 
-    std::optional<ResourceInfo> skyCube;
-    if (m_kit.ibl != nullptr)
+    std::optional<ResourceInfo> skyCube, irradiance, prefiltered, brdfLut;
+    if (m_kit.ibl != nullptr) {
         skyCube = m_kit.ibl->import(graph, O5MIblSet::Texture::Sky);
+        // The forward shader evaluates split-sum IBL from these three, so
+        // they have to be imported/declared here too (otherwise the baked
+        // images never leave their bake-time GENERAL layout).
+        irradiance = m_kit.ibl->import(graph, O5MIblSet::Texture::Irradiance);
+        prefiltered = m_kit.ibl->import(graph, O5MIblSet::Texture::Prefiltered);
+        brdfLut = m_kit.ibl->import(graph, O5MIblSet::Texture::BrdfLut);
+    }
+    std::optional<ResourceInfo> shadow;
+    if (!m_desc.shadowTarget.empty() && m_kit.appTargets != nullptr)
+        shadow = m_kit.appTargets->import(graph, m_desc.shadowTarget);
 
     std::vector<ResourceInfo> vertexBuffers, indexBuffers;
     O5MImportMeshBuffers(graph, frame.meshBuffers, vertexBuffers, indexBuffers);
@@ -278,7 +293,8 @@ void O5MForwardPlusRenderer::buildGraph(O5MRendergraph& graph, O5MRenderFrame& f
     graph.addGraphicPass(
         "forward-opaque",
         [this, depth, hdrColor, camera, lights, pointLights, areaLights, vertexBuffers,
-         indexBuffers](O5MPassBuilder& builder) mutable {
+         indexBuffers, shadow, irradiance, prefiltered, brdfLut](
+            O5MPassBuilder& builder) mutable {
             builder.read(depth, TexRead::Sampled);
             builder.read(camera, BufRead::Uniform);
             builder.read(lights, BufRead::Uniform);
@@ -287,6 +303,13 @@ void O5MForwardPlusRenderer::buildGraph(O5MRendergraph& graph, O5MRenderFrame& f
             // The lists this pass binds as set 3: declared here, or the graph
             // culls the culling passes as dead.
             m_culling->declareLightListReads(builder);
+            if (shadow)
+                builder.read(*shadow, TexRead::Sampled);
+            if (irradiance) {
+                builder.read(*irradiance, TexRead::Sampled);
+                builder.read(*prefiltered, TexRead::Sampled);
+                builder.read(*brdfLut, TexRead::Sampled);
+            }
             for (ResourceInfo& buffer : vertexBuffers)
                 builder.read(buffer, BufRead::VertexIndex);
             for (ResourceInfo& buffer : indexBuffers)

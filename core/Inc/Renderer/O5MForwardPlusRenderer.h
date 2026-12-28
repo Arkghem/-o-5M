@@ -32,6 +32,8 @@ struct O5MForwardPlusRendererDesc {
     // tile lists are bound into the opaque pass (set 3).
     std::function<std::unique_ptr<O5MLightCullingAlgorithm>(const O5MLightCullingInit&)>
         makeCulling;
+    // Optional shadow map target name, see O5MDeferredRendererDesc::shadowTarget.
+    std::string shadowTarget;
 };
 
 // Forward+ pipeline:

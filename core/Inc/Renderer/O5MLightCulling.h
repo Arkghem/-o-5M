@@ -22,6 +22,9 @@ struct O5MLightCullingInit {
     uint32_t frameInFlight;                  // for per-frame CPU-written data
     std::string shaderRoot;                  // absolute root for #include lookup
     std::string assetRoot;                   // absolute asset root (LTC LUTs)
+    // Fullscreen fragment shader of the deferred lighting pass. The default is
+    // the Phase 4 exercise; an app can point it at its own implementation.
+    std::string lightingFrag = "pbr/pbr_point_lights.frag";
 };
 
 struct O5MLightCullingInputViews {
@@ -34,6 +37,9 @@ struct O5MLightCullingInputViews {
     vk::ImageView depth;      // sampled depth
     // Deferred lighting pass only, see above.
     vk::ImageView hdrInput;   // lighting-global output
+    // Optional G-buffer material channel (metallic / roughness / ao) for the
+    // deferred lighting pass (set 1 b10 of the tile strategy).
+    vk::ImageView material = nullptr;
 };
 
 struct O5MLightCullingFrame {
@@ -104,6 +110,13 @@ public:
         return {};
     }
     virtual void writeLightListSet(DescriptorSet set) { (void)set; }
+
+    // Optional LTC LUT textures a forward shading pass needs to evaluate the
+    // culled area lights: merged into the same set as lightListBindings()
+    // (tile strategy: bindings 8 / 9, matching lighting-points' set 1).
+    // Empty / no-op for a strategy that does not provide them.
+    [[nodiscard]] virtual std::vector<BindingDesc> areaLutBindings() const { return {}; }
+    virtual void writeAreaLutSet(DescriptorSet set) { (void)set; }
 
     // The declaration that goes with that binding: call it in the setup
     // lambda of the pass that reads the lists, after addCullingPasses().

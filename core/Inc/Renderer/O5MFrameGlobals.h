@@ -51,8 +51,9 @@ struct O5MLightSet {
 
 // set 0 of every lighting / culling pass: the global frame set. Bindings
 // mirror shaders/common/camera.glsl and light.glsl:
-//   b0 camera UBO, b1 lights UBO, b2 shadow comparison sampler (reserved, not
-//   declared yet), b3/b4/b5 IBL, b6 point lights SSBO, b7 area lights SSBO.
+//   b0 camera UBO, b1 lights UBO, b2 shadow map (sampled depth texture; a
+//   neutral 1x1 dummy white texture until the app binds a real one),
+//   b3/b4/b5 IBL, b6 point lights SSBO, b7 area lights SSBO.
 class O5MFrameGlobals {
 public:
     static constexpr uint32_t kMaxPointLights = 256;
@@ -60,7 +61,7 @@ public:
     enum Binding : uint32_t {
         Camera = 0,
         Lights = 1,
-        ShadowSampler = 2,   // reserved for the shadow pass (P4 M3)
+        ShadowMap = 2,       // sampled depth map of the sun shadow pass
         Irradiance = 3,
         Prefiltered = 4,
         BrdfLut = 5,
@@ -99,6 +100,13 @@ public:
     // After the IBL bake: writes b3 / b4 / b5 of every slot.
     void bindIBL(const O5MIblSet& ibl);
 
+    // Load time / queue idle only: binds `sampleView` (a sampled depth view,
+    // e.g. O5MPersistentTarget::sampleView() of a depth target) to b2 of every
+    // slot, using the comparison-free linear clamp sampler. The view must stay
+    // valid while any frame using it is in flight. Without a call, b2 holds a
+    // 1x1 white dummy (shadow factor 1 everywhere).
+    void bindShadowMap(vk::ImageView sampleView);
+
     // Stage 3: declares + imports the four buffers of `slot` into the graph.
     FrameResources import(O5MRendergraph& graph, uint32_t slot);
 
@@ -123,6 +131,10 @@ private:
     DescriptorSetLayoutHandle m_layout;
     O5MLightSet m_lightSet;
     std::vector<Slot> m_slots;
+    vk::raii::Sampler m_shadowSampler = nullptr;
+    vk::raii::Image m_dummyShadowImage = nullptr;
+    vk::raii::DeviceMemory m_dummyShadowMemory = nullptr;
+    vk::raii::ImageView m_dummyShadowView = nullptr;
 };
 
 #endif // !O5M_FRAME_GLOBALS_H

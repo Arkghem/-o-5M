@@ -172,6 +172,7 @@ O5MApplication::O5MApplication(O5MAppConfig config)
           .swapchainFormat = m_swapchain.getFormat(),
           .swapchainExtent = m_swapchain.getExtent(),
           .hdrFormat = vk::Format::eR16G16B16A16Sfloat,
+          .appTargets = &m_targets,
       }) {
     std::cout << "[ok] device: " << m_device.getPhysicalDevice().getProperties().deviceName
               << "\n";

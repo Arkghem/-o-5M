@@ -86,6 +86,12 @@ public:
 
     void copyBufferToImage(const vk::raii::Buffer& src, const vk::raii::Image& dst,
                            vk::Format format, vk::Extent2D extent);
+    // Uploads a complete mip chain in one submission: mipOffsets[i] is the
+    // byte offset of level i inside src (levels are tightly packed). Leaves
+    // the image in ShaderReadOnlyOptimal for every level.
+    void copyBufferToImageMips(const vk::raii::Buffer& src, const vk::raii::Image& dst,
+                               vk::Format format, vk::Extent2D extent, uint32_t mipLevels,
+                               const std::vector<vk::DeviceSize>& mipOffsets);
 
     uint32_t getAllocationCount(void) const { return m_allocationCount; }
     uint32_t getMaxAllocationCount(void) const { return m_maxAllocationCount; }

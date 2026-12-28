@@ -3,10 +3,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
+#include <vector>
+
+#include <stb_image.h>
 
 #include "RHI/O5MDevice.h"
 #include "RHI/O5MPipeline.h"
@@ -22,6 +27,32 @@ constexpr vk::Format kLutFormat = vk::Format::eR16G16Sfloat;   // x = scale, y =
 const char* const kTextureNames[] = {"skyCube", "irradianceCube", "prefilteredCube",
                                      "brdfLUT"};
 constexpr uint32_t kComputeGroupSize = 32;   // local_size of the bake compute shaders
+
+// IEEE-754 float -> half, round to nearest (used for the HDRI equirect upload).
+uint16_t floatToHalf(const float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exponent = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mantissa = bits & 0x7FFFFFu;
+    if (exponent <= 0) {
+        if (exponent < -10)
+            return static_cast<uint16_t>(sign);
+        mantissa = (mantissa | 0x800000u) >> (1 - exponent);
+        return static_cast<uint16_t>(sign | ((mantissa + 0x1000u) >> 13));
+    }
+    if (exponent >= 31)
+        return static_cast<uint16_t>(sign | 0x7C00u);   // Inf / NaN
+    uint32_t rounded = mantissa + 0x1000u;
+    if (rounded & 0x800000u) {
+        rounded = 0;
+        ++exponent;
+    }
+    if (exponent >= 31)
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exponent) << 10) |
+                                 (rounded >> 13));
+}
 
 vk::SamplerCreateInfo linearClampSamplerInfo(void) {
     vk::SamplerCreateInfo info;
@@ -110,6 +141,12 @@ struct BrdfLutParams {
     uint32_t sampleCount;
 };
 static_assert(sizeof(BrdfLutParams) == 8, "must match brdf_lut.frag");
+// Mirrors the push_constant block of equirect_to_cube.glsl.
+struct EquirectCubeParams {
+    float yaw;
+    float pad0, pad1, pad2;
+};
+static_assert(sizeof(EquirectCubeParams) == 16, "must match equirect_to_cube.glsl");
 
 vk::PushConstantRange pushRange(const vk::ShaderStageFlagBits stage, const size_t bytes) {
     return vk::PushConstantRange(vk::ShaderStageFlags(stage), 0, static_cast<uint32_t>(bytes));
@@ -130,6 +167,58 @@ std::unique_ptr<O5MIblSet> O5MIBLBaker::bake(O5MDevice& device,
                                     "32 (compute local_size) and even (equirect = width x width/2)");
     }
     const uint32_t mips = config.prefilteredMips;
+
+    // Optional HDRI source: load the equirectangular .hdr, convert it to an
+    // RGBA16F texture (scale / clamp / half conversion on the CPU) and import
+    // it into the bake graph; the procedural equirect-sky pass is skipped.
+    const bool useEquirect = !config.equirectHdrPath.empty();
+    vk::raii::Image equirectImage = nullptr;
+    vk::raii::DeviceMemory equirectMemory = nullptr;
+    vk::raii::ImageView equirectView = nullptr;
+    vk::Extent2D equirectSourceExtent{};
+    if (useEquirect) {
+        int width = 0, height = 0, components = 0;
+        float* pixels = stbi_loadf(config.equirectHdrPath.c_str(), &width, &height, &components, 3);
+        if (pixels == nullptr || width <= 0 || height <= 0) {
+            throw std::runtime_error("O5MIBLBaker: cannot load HDRI '" +
+                                     config.equirectHdrPath + "'");
+        }
+        equirectSourceExtent = vk::Extent2D{static_cast<uint32_t>(width),
+                                            static_cast<uint32_t>(height)};
+        const size_t texelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+        std::vector<uint16_t> halfData(texelCount * 4);
+        for (size_t i = 0; i < texelCount; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                float value = pixels[i * 3 + static_cast<size_t>(c)] * config.equirectScale;
+                if (!std::isfinite(value))
+                    value = 0.0f;
+                if (config.equirectMaxRadiance > 0.0f)
+                    value = std::clamp(value, 0.0f, config.equirectMaxRadiance);
+                halfData[i * 4 + static_cast<size_t>(c)] = floatToHalf(value);
+            }
+            halfData[i * 4 + 3] = floatToHalf(1.0f);
+        }
+        stbi_image_free(pixels);
+
+        const vk::DeviceSize bytes = halfData.size() * sizeof(uint16_t);
+        auto [staging, stagingMemory] = device.createBuffer(
+            bytes, vk::BufferUsageFlagBits::eTransferSrc,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        void* mapped = stagingMemory.mapMemory(0, bytes);
+        std::memcpy(mapped, halfData.data(), bytes);
+        stagingMemory.unmapMemory();
+        const vk::Format equirectFormat = kIblFormat;
+        const vk::ImageUsageFlags equirectUsage =
+            vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
+        std::tie(equirectImage, equirectMemory) = device.createImage2D(
+            equirectFormat, equirectSourceExtent, 1, vk::ImageTiling::eOptimal, equirectUsage,
+            vk::MemoryPropertyFlagBits::eDeviceLocal);
+        device.copyBufferToImage(staging, equirectImage, equirectFormat, equirectSourceExtent);
+        equirectView = device.createImageView2D(*equirectImage, equirectFormat);
+        std::cout << "[ok] IBL HDRI source: " << std::filesystem::path(config.equirectHdrPath).filename().string()
+                  << " " << width << "x" << height << " (scale " << config.equirectScale
+                  << ", skyYaw " << config.skyYaw << " rad)\n";
+    }
 
     // Persisted outputs: allocated here, imported so the bake graph writes
     // through handles it does not own and they survive the graph.
@@ -225,7 +314,11 @@ std::unique_ptr<O5MIblSet> O5MIBLBaker::bake(O5MDevice& device,
         shaders.loadAs("fullscreen/equirect_sky.glsl", vk::ShaderStageFlagBits::eCompute)
             .getShaderModule());
     auto cubePipeline = std::make_shared<O5MPipeline>(
-        device, O5MPipelineSpec{.setLayouts = {descriptors.getLayout(convolveLayout)}});
+        device, O5MPipelineSpec{
+                    .setLayouts = {descriptors.getLayout(convolveLayout)},
+                    .pushConstants = {pushRange(vk::ShaderStageFlagBits::eCompute,
+                                                sizeof(EquirectCubeParams))},
+                });
     cubePipeline->createComputePipeline(
         shaders.loadAs("fullscreen/equirect_to_cube.glsl", vk::ShaderStageFlagBits::eCompute)
             .getShaderModule());
@@ -260,9 +353,21 @@ std::unique_ptr<O5MIblSet> O5MIBLBaker::bake(O5MDevice& device,
 
     // The only graph-owned resource: consumed by the conversion pass, then
     // forgotten with the graph.
-    const vk::Extent2D equirectExtent{config.skyCubeExtent.width, config.skyCubeExtent.width / 2};
+    const vk::Extent2D equirectExtent =
+        useEquirect ? equirectSourceExtent
+                    : vk::Extent2D{config.skyCubeExtent.width, config.skyCubeExtent.width / 2};
     std::string equirectName = "skyEquirect";
-    ResourceInfo equirectInfo(equirectName, equirectExtent, kIblFormat, ResourceSource::Created);
+    ResourceInfo equirectInfo = [&]() {
+        if (!useEquirect)
+            return ResourceInfo(equirectName, equirectExtent, kIblFormat, ResourceSource::Created);
+        graph.importTexture(equirectName, *equirectImage, *equirectView, kIblFormat,
+                            equirectExtent, vk::ImageUsageFlagBits::eSampled,
+                            vk::ImageLayout::eShaderReadOnlyOptimal);
+        ResourceInfo info(equirectName, equirectExtent, kIblFormat, ResourceSource::Imported);
+        std::get<ImageInfo>(info.info).usage = vk::ImageUsageFlagBits::eSampled;
+        std::get<ImageInfo>(info.info).initalLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+        return info;
+    }();
 
     ResourceInfo skyCubeInfo = set->import(graph, Texture::Sky);
     ResourceInfo irradianceInfo = set->import(graph, Texture::Irradiance);
@@ -271,22 +376,24 @@ std::unique_ptr<O5MIblSet> O5MIBLBaker::bake(O5MDevice& device,
 
     const SkyParams skyParams = config.sky;
 
-    graph.addComputePass("equirect-sky",
-                         [equirectInfo](O5MPassBuilder& builder) mutable {
-                             builder.write(equirectInfo, TexWrite::Storage);
-                         },
-                         [skyPipeline, skySet, skyParams, equirectInfo, equirectExtent,
-                          &descriptors](O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
-                             descriptors.writeImage(skySet, 0, vk::DescriptorType::eStorageImage,
-                                                    ctx.getImageView(equirectInfo.handle), nullptr,
-                                                    vk::ImageLayout::eGeneral);
-                             skyPipeline->bindPipeline(cmd);
-                             skyPipeline->bindDescriptorSet(cmd, skySet.set);
-                             skyPipeline->pushConstant(cmd, vk::ShaderStageFlagBits::eCompute,
-                                                       skyParams, 0);
-                             cmd.dispatch(equirectExtent.width / kComputeGroupSize,
-                                           equirectExtent.height / kComputeGroupSize, 1);
-                         });
+    if (!useEquirect) {
+        graph.addComputePass("equirect-sky",
+                             [equirectInfo](O5MPassBuilder& builder) mutable {
+                                 builder.write(equirectInfo, TexWrite::Storage);
+                             },
+                             [skyPipeline, skySet, skyParams, equirectInfo, equirectExtent,
+                              &descriptors](O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
+                                 descriptors.writeImage(skySet, 0, vk::DescriptorType::eStorageImage,
+                                                        ctx.getImageView(equirectInfo.handle), nullptr,
+                                                        vk::ImageLayout::eGeneral);
+                                 skyPipeline->bindPipeline(cmd);
+                                 skyPipeline->bindDescriptorSet(cmd, skySet.set);
+                                 skyPipeline->pushConstant(cmd, vk::ShaderStageFlagBits::eCompute,
+                                                           skyParams, 0);
+                                 cmd.dispatch(equirectExtent.width / kComputeGroupSize,
+                                               equirectExtent.height / kComputeGroupSize, 1);
+                             });
+    }
 
     graph.addComputePass("equirect-to-cube",
                          [equirectInfo, skyCubeInfo](O5MPassBuilder& builder) mutable {
@@ -294,13 +401,17 @@ std::unique_ptr<O5MIblSet> O5MIBLBaker::bake(O5MDevice& device,
                              builder.write(skyCubeInfo, TexWrite::Storage);
                          },
                          [cubePipeline, cubeSet, equirectInfo, &descriptors, sampler,
-                          skySize](O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
+                          skySize, skyYaw = config.skyYaw](
+                             O5MRenderContext& ctx, vk::raii::CommandBuffer& cmd) {
                              descriptors.writeImage(
                                  cubeSet, 0, vk::DescriptorType::eCombinedImageSampler,
                                  ctx.getImageView(equirectInfo.handle), sampler,
                                  vk::ImageLayout::eShaderReadOnlyOptimal);
                              cubePipeline->bindPipeline(cmd);
                              cubePipeline->bindDescriptorSet(cmd, cubeSet.set);
+                             cubePipeline->pushConstant(
+                                 cmd, vk::ShaderStageFlagBits::eCompute,
+                                 EquirectCubeParams{skyYaw, 0.0f, 0.0f, 0.0f}, 0);
                              // one z work group per cube face
                              cmd.dispatch(skySize / kComputeGroupSize,
                                            skySize / kComputeGroupSize, 6);

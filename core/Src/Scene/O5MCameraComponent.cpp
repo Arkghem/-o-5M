@@ -121,6 +121,27 @@ void O5MCameraComponent::processMouseScroll(float yOffset) {
     projectionDirty = true;
 }
 
+void O5MCameraComponent::setPose(const glm::vec3& position, float yawDegrees,
+                                 float pitchDegrees) {
+    m_position = position;
+    m_yaw = yawDegrees;
+    m_pitch = glm::clamp(pitchDegrees, -89.0f, 89.0f);
+    updateCameraVectors();
+}
+
+void O5MCameraComponent::lookAt(const glm::vec3& eye, const glm::vec3& target) {
+    const glm::vec3 delta = target - eye;
+    const float length = glm::length(delta);
+    if (length < 1e-6f) {
+        setPose(eye, m_yaw, m_pitch);
+        return;
+    }
+    const glm::vec3 dir = delta / length;
+    const float yaw = glm::degrees(std::atan2(dir.z, dir.x));
+    const float pitch = glm::degrees(std::asin(glm::clamp(dir.y, -1.0f, 1.0f)));
+    setPose(eye, yaw, pitch);
+}
+
 void O5MCameraComponent::onInitializing(void) {
     m_position = glm::vec3(0.0f, 0.0f, 3.0f);
     m_front = glm::vec3(0.0f, 0.0f, -1.0f);

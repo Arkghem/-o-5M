@@ -185,6 +185,9 @@ void O5MDeferredRenderer::updateCullingInputs(void) {
         .normal = m_targets.at(m_desc.gbuffer.channels[1].name).sampleView(),
         .depth = m_targets.at(kDepth).sampleView(),
         .hdrInput = m_targets.at(kHdrColor).sampleView(),
+        .material = m_desc.gbuffer.channels.size() > 2
+                        ? m_targets.at(m_desc.gbuffer.channels[2].name).sampleView()
+                        : nullptr,
     });
 }
 
@@ -244,6 +247,9 @@ void O5MDeferredRenderer::buildGraph(O5MRendergraph& graph, O5MRenderFrame& fram
         prefiltered = m_kit.ibl->import(graph, O5MIblSet::Texture::Prefiltered);
         brdfLut = m_kit.ibl->import(graph, O5MIblSet::Texture::BrdfLut);
     }
+    std::optional<ResourceInfo> shadow;
+    if (!m_desc.shadowTarget.empty() && m_kit.appTargets != nullptr)
+        shadow = m_kit.appTargets->import(graph, m_desc.shadowTarget);
 
     std::vector<ResourceInfo> vertexBuffers, indexBuffers;
     O5MImportMeshBuffers(graph, frame.meshBuffers, vertexBuffers, indexBuffers);
@@ -284,7 +290,7 @@ void O5MDeferredRenderer::buildGraph(O5MRendergraph& graph, O5MRenderFrame& fram
     graph.addGraphicPass(
         "lighting-global",
         [channels, depth, hdrColor, camera, lights, sky, irradiance, prefiltered,
-         brdfLut](O5MPassBuilder& builder) mutable {
+         brdfLut, shadow](O5MPassBuilder& builder) mutable {
             for (ResourceInfo& channel : channels)
                 builder.read(channel, TexRead::Sampled);
             builder.read(depth, TexRead::Sampled);
@@ -296,6 +302,8 @@ void O5MDeferredRenderer::buildGraph(O5MRendergraph& graph, O5MRenderFrame& fram
                 builder.read(*prefiltered, TexRead::Sampled);
                 builder.read(*brdfLut, TexRead::Sampled);
             }
+            if (shadow)
+                builder.read(*shadow, TexRead::Sampled);
             builder.write(hdrColor, TexWrite::ColorClear);
         },
         [this, hdrColor, extent, set0](O5MRenderContext& context,

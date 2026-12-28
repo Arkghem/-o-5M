@@ -15,8 +15,14 @@
 // For a Lambertian diffuse lobe the identity matrix is used: the polygon
 // integral then returns (1/pi) * integral max(0, N.L) dOmega over the emitter.
 
-layout(set = 1, binding = 8) uniform sampler2D uLtcLut1;
-layout(set = 1, binding = 9) uniform sampler2D uLtcLut2;
+// The deferred lighting-points pass binds the LUTs in set 1; a forward shading
+// pass can define O5M_LTC_SET before including this file to bind them in its
+// tile-list set (set 3) instead.
+#ifndef O5M_LTC_SET
+#define O5M_LTC_SET 1
+#endif
+layout(set = O5M_LTC_SET, binding = 8) uniform sampler2D uLtcLut1;
+layout(set = O5M_LTC_SET, binding = 9) uniform sampler2D uLtcLut2;
 
 const float kLtcLutSize  = 64.0;
 const float kLtcLutScale = (kLtcLutSize - 1.0) / kLtcLutSize;

@@ -326,6 +326,85 @@ void O5MDevice::copyBufferToImage(const vk::raii::Buffer& src, const vk::raii::I
     m_queue.waitIdle();
 }
 
+void O5MDevice::copyBufferToImageMips(const vk::raii::Buffer& src, const vk::raii::Image& dst,
+                                      vk::Format format, vk::Extent2D extent,
+                                      uint32_t mipLevels,
+                                      const std::vector<vk::DeviceSize>& mipOffsets) {
+    if (mipLevels == 0 || mipOffsets.size() != mipLevels) {
+        throw std::invalid_argument("O5MDevice::copyBufferToImageMips: bad mip description");
+    }
+    vk::CommandBufferAllocateInfo allocInfo {
+        .commandPool = *m_copyCommandPool,
+        .level = vk::CommandBufferLevel::ePrimary,
+        .commandBufferCount = 1
+    };
+
+    vk::raii::CommandBuffers commandBuffers(m_device, allocInfo);
+    vk::raii::CommandBuffer& cmd = commandBuffers.front();
+
+    vk::ImageSubresourceRange range {
+        .aspectMask = aspectFromFormat(format),
+        .baseMipLevel = 0,
+        .levelCount = mipLevels,
+        .baseArrayLayer = 0,
+        .layerCount = 1
+    };
+
+    vk::ImageMemoryBarrier before {
+        .srcAccessMask = vk::AccessFlagBits::eNone,
+        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .image = dst,
+        .subresourceRange = range,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED
+    };
+    vk::ImageMemoryBarrier after {
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+        .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+        .image = dst,
+        .subresourceRange = range,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED
+    };
+
+    cmd.begin(vk::CommandBufferBeginInfo{
+        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit
+    });
+    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+                        vk::PipelineStageFlagBits::eTransfer, {}, nullptr, nullptr, before);
+
+    uint32_t width = extent.width;
+    uint32_t height = extent.height;
+    for (uint32_t mip = 0; mip < mipLevels; ++mip) {
+        vk::BufferImageCopy copyRegion {
+            .bufferOffset = mipOffsets[mip],
+            .imageSubresource = {
+                .aspectMask = aspectFromFormat(format),
+                .mipLevel = mip,
+                .baseArrayLayer = 0,
+                .layerCount = 1
+            },
+            .imageExtent = { std::max(1u, width), std::max(1u, height), 1 }
+        };
+        cmd.copyBufferToImage(*src, *dst, vk::ImageLayout::eTransferDstOptimal, copyRegion);
+        width >>= 1;
+        height >>= 1;
+    }
+
+    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                        vk::PipelineStageFlagBits::eAllCommands, {}, nullptr, nullptr, after);
+    cmd.end();
+
+    vk::SubmitInfo submitInfo;
+    submitInfo.setCommandBuffers(*cmd);
+    m_queue.submit(submitInfo);
+    m_queue.waitIdle();
+}
+
 O5MDevice::SwapchainBundle O5MDevice::createSwapchain(
     const vk::raii::SurfaceKHR& surface,
     vk::Extent2D requestedExtent

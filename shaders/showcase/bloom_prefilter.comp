@@ -1,0 +1,48 @@
+#version 450
+
+// Bloom prefilter + 4x downsample. Thread (x, y) corresponds to the 4x4 block
+// of the HDR source starting at (4x, 4y); the result is stored at pixel (x, y)
+// of the full-resolution fx target (only its top-left quarter is used).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSource;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D oBloom;
+
+const float kThreshold = 1.15;   // exposed scene units
+const float kKnee      = 0.65;
+
+float brightness(vec3 c) {
+    return max(max(c.r, c.g), c.b);
+}
+
+void main() {
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 srcSize = textureSize(uSource, 0);
+    ivec2 dstSize = (srcSize + 3) / 4;
+    if (any(greaterThanEqual(dst, dstSize)))
+        return;
+
+    vec3 sum = vec3(0.0);
+    float weightSum = 0.0;
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            ivec2 pixel = min(dst * 4 + ivec2(x, y), srcSize - 1);
+            vec2 uv = (vec2(pixel) + 0.5) / vec2(srcSize);
+            vec3 c = textureLod(uSource, uv, 0.0).rgb;
+            float luma = brightness(c);
+            float soft = clamp(luma - kThreshold + kKnee, 0.0, 2.0 * kKnee);
+            soft = soft * soft / (4.0 * kKnee + 1e-4);
+            float contribution = max(soft, luma - kThreshold) / max(luma, 1e-4);
+            c = min(c, vec3(48.0)) * contribution;
+            // Weighted average to tame single-pixel fireflies.
+            float w = 1.0 / (1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722)));
+            sum += c * w;
+            weightSum += w;
+        }
+    }
+    vec3 result = sum / max(weightSum, 1e-4);
+    ivec2 outSize = imageSize(oBloom);
+    if (all(lessThan(dst, outSize)))
+        imageStore(oBloom, dst, vec4(result, 1.0));
+}

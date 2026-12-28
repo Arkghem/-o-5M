@@ -33,6 +33,8 @@ public:
     [[nodiscard]] std::vector<BindingDesc> lightListBindings() const override;
     void writeLightListSet(DescriptorSet set) override;
     void declareLightListReads(O5MPassBuilder& builder) const override;
+    [[nodiscard]] std::vector<BindingDesc> areaLutBindings() const override;
+    void writeAreaLutSet(DescriptorSet set) override;
 
 private:
     struct StorageBuffer {
@@ -69,6 +71,7 @@ private:
     O5MDescriptorAllocator& m_descriptors;
     std::string m_shaderRoot;
     std::string m_assetRoot;
+    std::string m_lightingFrag;
 
     DescriptorSetLayoutHandle m_pointLightsInputsLayout{};
     DescriptorSetLayoutHandle m_tileDepthLayout{};

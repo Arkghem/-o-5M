@@ -69,6 +69,11 @@ struct O5MDeferredRendererDesc {
     // this pipeline deferred.
     std::function<std::unique_ptr<O5MLightCullingAlgorithm>(const O5MLightCullingInit&)>
         makeCulling;
+    // Optional: name of an application persistent depth target (app.targets())
+    // that a separate pass in onBuildGraph fills with a sun shadow depth map.
+    // When set, lighting-global declares a sampled read of it, so the graph
+    // orders the shadow pass before lighting; the shader samples frame set 0 b2.
+    std::string shadowTarget;
 };
 
 // Deferred pipeline (docs/phase4-light-culling.md, "runtime graph" pass table):

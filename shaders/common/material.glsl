@@ -8,7 +8,7 @@ struct MaterialParams {
     vec4 flags;
 };
 
-const uint kMaterialTableCapacity = 64u;
+const uint kMaterialTableCapacity = 128u;
 
 layout(set = 1, binding = 0) uniform Materials {MaterialParams items[kMaterialTableCapacity];} materials;
 

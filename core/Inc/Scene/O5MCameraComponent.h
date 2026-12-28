@@ -62,9 +62,16 @@ public:
    void updateCameraVectors(void);
    void move(ECameraMovement direction, float deltaTime);
 
-   void processKey(O5MKeyboardEvent::E_KeyboardKey key, bool isDown);
-   void processMouseMovement(float xOffset, float yOffset); 
-   void processMouseScroll(float yOffset);
+    void processKey(O5MKeyboardEvent::E_KeyboardKey key, bool isDown);
+    void processMouseMovement(float xOffset, float yOffset); 
+    void processMouseScroll(float yOffset);
+
+    // Unattended camera placement: position, yaw and pitch in degrees (same
+    // convention as mouse look: yaw -90 looks along -Z, positive pitch looks
+    // up). Useful for scripted captures and debug views.
+    void setPose(const glm::vec3& position, float yawDegrees, float pitchDegrees);
+    // Places the camera at `eye` and aims it at `target` (world up = +Y).
+    void lookAt(const glm::vec3& eye, const glm::vec3& target);
 private:
     void onInitializing(void) override;
     void update(float deltaTime) override;

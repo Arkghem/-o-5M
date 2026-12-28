@@ -14,6 +14,8 @@
 #include "Renderer/O5MSceneCollector.h"
 #include "Renderer/O5MShaderLibrary.h"
 
+class O5MPersistentTargets;
+
 // What one frame hands to the renderer's stage 3 (and to onBuildGraph). Filled
 // by O5MApplication between stage 2 and stage 3. It is a frame snapshot: the
 // buffers it names must stay alive until this frame's fence signals.
@@ -49,6 +51,9 @@ struct O5MRenderKit {
     vk::Format swapchainFormat = vk::Format::eUndefined;
     vk::Extent2D swapchainExtent{};  // initial; renderers learn changes through onResize()
     vk::Format hdrFormat = vk::Format::eR16G16B16A16Sfloat;
+    // The application's own persistent targets: a renderer whose desc names an
+    // app target (the shadow map) imports it from here.
+    O5MPersistentTargets* appTargets = nullptr;
 };
 
 #endif // !O5M_RENDER_FRAME_H

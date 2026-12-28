@@ -25,7 +25,8 @@ O5MTileLightCulling::O5MTileLightCulling(O5MLightCullingInit init)
     : m_device(init.device),
       m_descriptors(init.descriptors),
       m_shaderRoot(std::move(init.shaderRoot)),
-      m_assetRoot(std::move(init.assetRoot)) {
+      m_assetRoot(std::move(init.assetRoot)),
+      m_lightingFrag(std::move(init.lightingFrag)) {
     if (init.globalSetLayout == nullptr) {
         throw std::invalid_argument("O5MTileLightCulling: null global set layout");
     }
@@ -34,6 +35,9 @@ O5MTileLightCulling::O5MTileLightCulling(O5MLightCullingInit init)
     }
     if (m_assetRoot.empty()) {
         throw std::invalid_argument("O5MTileLightCulling: empty asset root");
+    }
+    if (m_lightingFrag.empty()) {
+        throw std::invalid_argument("O5MTileLightCulling: empty lighting fragment shader");
     }
 
     m_pointLightsInputsLayout = m_descriptors.createLayout(
@@ -48,6 +52,7 @@ O5MTileLightCulling::O5MTileLightCulling(O5MLightCullingInit init)
             {7, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eFragment},
             {8, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
             {9, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
+            {10, vk::DescriptorType::eCombinedImageSampler, vk::ShaderStageFlagBits::eFragment},
         });
     m_tileDepthLayout = m_descriptors.createLayout(
         DescriptorSetLayoutDesc{
@@ -119,7 +124,7 @@ void O5MTileLightCulling::createPipelines(
     O5MShaderResource tileDepthComp("tile_depth.glsl", vk::ShaderStageFlagBits::eCompute, m_device);
     O5MShaderResource tileCullComp("tile_light_cull.glsl", vk::ShaderStageFlagBits::eCompute, m_device);
     loadShader(fullscreenVert, "fullscreen/quad.vert");
-    loadShader(pointLightsFrag, "pbr/pbr_point_lights.frag");
+    loadShader(pointLightsFrag, m_lightingFrag.c_str());
     loadShader(tileDepthComp, "culling/tile_depth.glsl");
     loadShader(tileCullComp, "culling/tile_light_cull.glsl");
 
@@ -223,6 +228,8 @@ void O5MTileLightCulling::updateInputs(const O5MLightCullingInputViews& inputs) 
         m_descriptors.writeImage(m_pointLightsInputsSet, 1, kImage, inputs.normal, m_sampler);
         m_descriptors.writeImage(m_pointLightsInputsSet, 2, kImage, inputs.depth, m_sampler);
         m_descriptors.writeImage(m_pointLightsInputsSet, 3, kImage, inputs.hdrInput, m_sampler);
+        m_descriptors.writeImage(m_pointLightsInputsSet, 10, kImage,
+                                 inputs.material ? inputs.material : inputs.normal, m_sampler);
     }
     m_descriptors.writeBuffer(m_pointLightsInputsSet, 4, kStorage,
         { *m_tileLightCount.buffer, 0, kCountBytes });
@@ -487,4 +494,19 @@ void O5MTileLightCulling::writeLightListSet(DescriptorSet set) {
     m_descriptors.writeBuffer(set, 5, kStorage, { *m_tileLightList.buffer, 0, vk::WholeSize });
     m_descriptors.writeBuffer(set, 6, kStorage, { *m_tileAreaLightCount.buffer, 0, countBytes });
     m_descriptors.writeBuffer(set, 7, kStorage, { *m_tileAreaLightList.buffer, 0, vk::WholeSize });
+}
+
+std::vector<BindingDesc> O5MTileLightCulling::areaLutBindings() const {
+    const vk::DescriptorType kImage = vk::DescriptorType::eCombinedImageSampler;
+    const vk::ShaderStageFlags kStage = vk::ShaderStageFlagBits::eFragment;
+    return {
+        {8, kImage, kStage},
+        {9, kImage, kStage},
+    };
+}
+
+void O5MTileLightCulling::writeAreaLutSet(DescriptorSet set) {
+    const vk::DescriptorType kImage = vk::DescriptorType::eCombinedImageSampler;
+    m_descriptors.writeImage(set, 8, kImage, *m_ltcLut1.view, m_sampler);
+    m_descriptors.writeImage(set, 9, kImage, *m_ltcLut2.view, m_sampler);
 }

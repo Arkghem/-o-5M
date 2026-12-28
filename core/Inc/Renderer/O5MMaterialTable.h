@@ -12,7 +12,10 @@
 
 class O5MMaterialTable {
 public:
-    static constexpr uint32_t kCapacity = 64u;
+    // 128 slots (8 KB UBO): room for the showcase scene's many imported and
+    // runtime materials. Must match kMaterialTableCapacity in
+    // shaders/common/material.glsl.
+    static constexpr uint32_t kCapacity = 128u;
     [[nodiscard]] size_t size(void) const { return m_materials.size(); }
 
     O5MMaterialTable(

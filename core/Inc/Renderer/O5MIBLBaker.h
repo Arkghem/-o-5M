@@ -93,6 +93,19 @@ public:
     };
     struct Config {
         SkyParams sky;
+        // Optional HDRI source: when non-empty, the sky cube is converted from
+        // this equirectangular Radiance .hdr file instead of the procedural
+        // sky above. The path is absolute.
+        std::string equirectHdrPath;
+        // Exposure normalisation applied to the HDRI's linear radiance.
+        float equirectScale = 1.0f;
+        // Clamps radiance after scaling (<= 0 disables the clamp). Keeps the
+        // sun disk white while preventing IBL fireflies.
+        float equirectMaxRadiance = 0.0f;
+        // Rotates the environment around +Y (radians). The equirect -> cube
+        // pass adds this to the sampled azimuth: a sun at image azimuth phi
+        // appears in world space at phi - skyYaw.
+        float skyYaw = 0.0f;
         vk::Extent2D skyCubeExtent{2048, 2048};
         vk::Extent2D irradianceCubeExtent{64, 64};
         vk::Extent2D prefilteredCubeExtent{128, 128};

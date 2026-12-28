@@ -1,0 +1,3 @@
+#version 450
+#define BLOOM_DIR 0
+#include "showcase/bloom_blur.glsl"
